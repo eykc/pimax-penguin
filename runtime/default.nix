@@ -111,7 +111,6 @@ let
     python = lib.getExe pkgs.python3;
     manifest = "${monado}/share/openxr/1/openxr_monado.json";
     tracker = "${basalt}/lib/libbasalt.so";
-    wake = "${tools}/bin/pimax-wake";
   };
   roomSetup = pkgs.replaceVars ./room/setup.py {
     matcher = "${roommap}/bin/p3c-roommap";

@@ -47,6 +47,13 @@ lenses. The module lists the fix in `hardware.pimax.nvidiaPatches`. Add
 it to your driver's `patchesOpen`, rebuild and restart.
 [Upstream fix](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1401)
 
+An idle headset shows no display, so a host that also has an AMD GPU
+cannot tell which card the cable is on. Name it once for every session.
+
+```nix
+environment.sessionVariables.PIMAX_GPU = "nvidia";
+```
+
 ```nix
 hardware.nvidia.package = config.boot.kernelPackages.nvidiaPackages.mkDriver {
   # Your driver's version and hashes go here.
