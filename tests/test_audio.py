@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 audio = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/pimax-audio"))
 route = audio["route"]
 claim_speaker = audio["claim_speaker"]
+release_speaker = audio["release_speaker"]
 wait_for_microphone = audio["wait_for_microphone"]
 MIC = "alsa_input.usb-Pimax_Corporation_Pimax_Dream_Air_serial-04.analog-stereo"
 
@@ -54,7 +55,8 @@ class AudioRouting(unittest.TestCase):
 
 
 class SpeakerClaim(unittest.TestCase):
-    def claim(self, active_profile, default):
+    def pactl(self, function, claim, default, sinks=("headset",), active_profile="output:hdmi-stereo"):
+        """Run a claim or release against one GPU card; return the pactl commands and the result."""
         ports = {
             "hdmi-output-0": {"properties": {"device.product.name": "Monitor"}, "profiles": ["output:hdmi-stereo"]},
             "hdmi-output-1": {"properties": {"device.product.name": "Pimax"},
@@ -62,23 +64,35 @@ class SpeakerClaim(unittest.TestCase):
         }
         inventory = {
             "cards": [{"name": "gpu", "active_profile": active_profile, "ports": ports}],
-            "sinks": [{"name": "headset", "active_port": "hdmi-output-1", "properties": {"device.name": "gpu"}}],
+            "sinks": [{"name": name, "active_port": "hdmi-output-1", "properties": {"device.name": "gpu"}}
+                      for name in sinks],
         }
-        undo = []
-        with patch.dict(claim_speaker.__globals__, listing=inventory.__getitem__), patch("subprocess.run") as run:
+        with patch.dict(function.__globals__, listing=inventory.__getitem__), patch("subprocess.run") as run:
             run.return_value = Mock(returncode=0, stdout=default + "\n")
-            claim_speaker(undo)
-        return [call.args[0] for call in run.call_args_list], undo
+            result = function(claim)
+        return [call.args[0] for call in run.call_args_list], result
 
-    def test_takes_the_card_from_a_monitor_and_becomes_the_default_output(self):
-        commands, undo = self.claim("output:hdmi-stereo", "desktop")
-        self.assertEqual(commands, [["pactl", "set-card-profile", "gpu", "output:hdmi-stereo-extra1"],
-                                    ["pactl", "get-default-sink"],
-                                    ["pactl", "set-default-sink", "headset"]])
-        self.assertEqual(undo, [["pactl", "set-card-profile", "gpu", "output:hdmi-stereo"],
-                                ["pactl", "set-default-sink", "desktop"]])
+    def test_takes_the_card_from_a_monitor_then_waits_for_the_headset_output(self):
+        claim = {}
+        commands, claimed = self.pactl(claim_speaker, claim, "desktop", sinks=())
+        self.assertEqual(commands, [["pactl", "set-card-profile", "gpu", "output:hdmi-stereo-extra1"]])
+        self.assertFalse(claimed)
+        self.assertEqual(claim, {"profile": ["gpu", "output:hdmi-stereo"]})
 
-    def test_leaves_a_headset_that_already_has_the_card_and_the_default(self):
-        commands, undo = self.claim("output:hdmi-surround-extra1", "headset")
+    def test_makes_the_headset_the_default_output(self):
+        claim = {}
+        commands, claimed = self.pactl(claim_speaker, claim, "desktop", active_profile="output:hdmi-stereo-extra1")
+        self.assertEqual(commands, [["pactl", "get-default-sink"], ["pactl", "set-default-sink", "headset"]])
+        self.assertTrue(claimed)
+        self.assertEqual(claim, {"default": ["headset", "desktop"]})
+
+    def test_release_puts_the_card_and_the_default_back(self):
+        claim = {"profile": ["gpu", "output:hdmi-stereo"], "default": ["headset", "desktop"]}
+        commands, _ = self.pactl(release_speaker, claim, "headset")
+        self.assertEqual(commands, [["pactl", "get-default-sink"],
+                                    ["pactl", "set-default-sink", "desktop"],
+                                    ["pactl", "set-card-profile", "gpu", "output:hdmi-stereo"]])
+
+    def test_release_keeps_an_output_the_user_chose_during_the_session(self):
+        commands, _ = self.pactl(release_speaker, {"default": ["headset", "desktop"]}, "bluetooth")
         self.assertEqual(commands, [["pactl", "get-default-sink"]])
-        self.assertEqual(undo, [])

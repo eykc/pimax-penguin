@@ -2,6 +2,7 @@
 """Run an application with its playback and microphone routed to the Dream Air."""
 
 import argparse
+import itertools
 import json
 import os
 import signal
@@ -43,8 +44,12 @@ def speaker(cards, sinks):
     return next((s for s in sinks if (s["properties"].get("device.name"), s["active_port"]) in ports), None)
 
 
-def claim_speaker(undo):
-    """Give the headset an output and make it the default, noting how to put both back."""
+def default_sink():
+    return subprocess.run([PACTL, "get-default-sink"], capture_output=True, text=True).stdout.strip()
+
+
+def claim_speaker(claim):
+    """Give the headset an output and make it the default. True once it is; `claim` notes what changed."""
     cards = listing("cards")
     # A card plays one profile at a time. A monitor on the same GPU keeps it off the headset.
     for card in cards:
@@ -53,13 +58,24 @@ def claim_speaker(undo):
             stereo = next((name for name in profiles if "stereo" in name), None)
             if is_headset(port) and stereo and card["active_profile"] not in profiles:
                 if subprocess.run([PACTL, "set-card-profile", card["name"], stereo]).returncode == 0:
-                    undo.append([PACTL, "set-card-profile", card["name"], card["active_profile"]])
-    # Desktop volume keys and the headset's own buttons change the default output.
+                    claim.setdefault("profile", [card["name"], card["active_profile"]])
     sink = speaker(cards, listing("sinks"))
-    default = subprocess.run([PACTL, "get-default-sink"], capture_output=True, text=True).stdout.strip()
-    if sink and default and default != sink["name"]:
-        if subprocess.run([PACTL, "set-default-sink", sink["name"]]).returncode == 0:
-            undo.append([PACTL, "set-default-sink", default])
+    if not sink:
+        return False
+    # Desktop volume keys and the headset's own buttons change the default output.
+    default = default_sink()
+    if default != sink["name"] and subprocess.run([PACTL, "set-default-sink", sink["name"]]).returncode == 0:
+        claim["default"] = [sink["name"], default]
+    return True
+
+
+def release_speaker(claim):
+    """Put back what claim_speaker changed. A default the user chose since then stays."""
+    headset, default = claim.get("default", ("", ""))
+    if default and default_sink() == headset:
+        subprocess.run([PACTL, "set-default-sink", default])
+    if "profile" in claim:
+        subprocess.run([PACTL, "set-card-profile", *claim["profile"]])
 
 
 def route(client_id, microphone):
@@ -88,18 +104,19 @@ def main():
     tag = str(os.getpid())
     props = os.environ.get("PULSE_PROP", "")
     env = dict(os.environ, PULSE_SOURCE=microphone, PULSE_PROP=f"{props} pimax.session={tag}".strip())
-    undo = []
+    claim = {}
     # The DP sink may appear several seconds after a game opens its SDL stream.
     with subprocess.Popen([PACTL, "subscribe"], env=dict(os.environ, LC_ALL="C"),
                           stdout=subprocess.PIPE, text=True) as events:
         def follow():
             try:
-                claim_speaker(undo)
-                route(tag, microphone)
-                for event in events.stdout:
-                    if "remove" not in event and any(k in event for k in ("on sink", "on source", "on card")):
-                        claim_speaker(undo)
-                        route(tag, microphone)
+                changes = (event for event in events.stdout if "remove" not in event
+                           and any(k in event for k in ("on sink", "on source", "on card")))
+                for _ in itertools.chain([None], changes):
+                    claimed = claim_speaker(claim)
+                    route(tag, microphone)
+                    if claimed:
+                        break  # From here on, the output the user picks on the desktop holds.
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"pimax-audio: {error}", file=sys.stderr)
 
@@ -107,6 +124,9 @@ def main():
         worker.start()
         try:
             with subprocess.Popen(command, env=env) as app:
+                # Ctrl+C reaches the app too. Outlive it to put the audio back.
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+
                 def stop(signum, frame):
                     app.send_signal(signum)
                 signal.signal(signal.SIGTERM, stop)
@@ -115,8 +135,7 @@ def main():
         finally:
             events.terminate()
             worker.join(timeout=5)
-            for command in reversed(undo):
-                subprocess.run(command)
+            release_speaker(claim)
 
 
 if __name__ == "__main__":
