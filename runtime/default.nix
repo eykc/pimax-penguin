@@ -83,6 +83,8 @@ let
       substituteInPlace src/xrt/rust/monado-build/src/lib.rs \
         --replace-fail 'line.strip_circumfix("/* #undef ", " */")' \
           'line.strip_prefix("/* #undef ").and_then(|rest| rest.strip_suffix(" */"))'
+      substituteInPlace src/xrt/drivers/pimax_p3c/src/device/session/volume_keys.rs \
+        --replace-fail 'Command::new("pactl")' 'Command::new("${lib.getBin pkgs.pulseaudio}/bin/pactl")'
       substituteInPlace src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs \
         --replace-fail 'Box::as_mut_ptr(&mut self.tracking_origin)' \
           '(&raw mut *self.tracking_origin)'

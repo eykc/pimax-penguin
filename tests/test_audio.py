@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 audio = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/pimax-audio"))
 route = audio["route"]
+claim_speaker = audio["claim_speaker"]
 wait_for_microphone = audio["wait_for_microphone"]
 MIC = "alsa_input.usb-Pimax_Corporation_Pimax_Dream_Air_serial-04.analog-stereo"
 
@@ -50,3 +51,34 @@ class AudioRouting(unittest.TestCase):
         with patch.dict(route.__globals__, listing=inventory.__getitem__), patch("subprocess.run") as move:
             route("game", "mic")
         move.assert_called_once_with(["pactl", "move-sink-input", "6", "sink3"])
+
+
+class SpeakerClaim(unittest.TestCase):
+    def claim(self, active_profile, default):
+        ports = {
+            "hdmi-output-0": {"properties": {"device.product.name": "Monitor"}, "profiles": ["output:hdmi-stereo"]},
+            "hdmi-output-1": {"properties": {"device.product.name": "Pimax"},
+                              "profiles": ["output:hdmi-stereo-extra1", "output:hdmi-surround-extra1"]},
+        }
+        inventory = {
+            "cards": [{"name": "gpu", "active_profile": active_profile, "ports": ports}],
+            "sinks": [{"name": "headset", "active_port": "hdmi-output-1", "properties": {"device.name": "gpu"}}],
+        }
+        undo = []
+        with patch.dict(claim_speaker.__globals__, listing=inventory.__getitem__), patch("subprocess.run") as run:
+            run.return_value = Mock(returncode=0, stdout=default + "\n")
+            claim_speaker(undo)
+        return [call.args[0] for call in run.call_args_list], undo
+
+    def test_takes_the_card_from_a_monitor_and_becomes_the_default_output(self):
+        commands, undo = self.claim("output:hdmi-stereo", "desktop")
+        self.assertEqual(commands, [["pactl", "set-card-profile", "gpu", "output:hdmi-stereo-extra1"],
+                                    ["pactl", "get-default-sink"],
+                                    ["pactl", "set-default-sink", "headset"]])
+        self.assertEqual(undo, [["pactl", "set-card-profile", "gpu", "output:hdmi-stereo"],
+                                ["pactl", "set-default-sink", "desktop"]])
+
+    def test_leaves_a_headset_that_already_has_the_card_and_the_default(self):
+        commands, undo = self.claim("output:hdmi-surround-extra1", "headset")
+        self.assertEqual(commands, [["pactl", "get-default-sink"]])
+        self.assertEqual(undo, [])

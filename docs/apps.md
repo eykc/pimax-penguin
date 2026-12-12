@@ -7,6 +7,13 @@ with Penguin's OpenXR runtime. The app owns the headset until it exits.
 pimax-run hello_xr -g Vulkan2
 ```
 
+The app's sound plays in the headset and its microphone is the
+headset's. The speakers use DisplayPort and the microphone uses USB.
+While the app runs the headset is the default output, so the desktop
+volume keys and the headset's volume buttons both change it. A graphics
+card that also feeds a monitor's speakers lends its audio to the headset
+for the session. Both settings return when the app exits.
+
 ## Unreal
 
 From the packaged build directory, pass the game's Linux launcher to
@@ -17,9 +24,8 @@ pimax-run ./Linux/MyGame.sh
 ```
 
 For a staged Unreal build, Penguin recognizes the adjacent
-`MyGame/Binaries/Linux` directory, routes the headset audio and runs
-the game through the host's `steam-run`. The speakers use DisplayPort
-and the microphone uses USB.
+`MyGame/Binaries/Linux` directory and runs the game through the host's
+`steam-run` with `-vr -vulkan`.
 
 For VR Preview, enable Unreal's OpenXR plugin and launch the Editor
 with your project. If your system supplies a `ue` project launcher,

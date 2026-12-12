@@ -48,10 +48,10 @@ case "$1" in
             fi
             game=$(realpath -- "$1")
             shift
-            set -- @tools@/bin/pimax-audio steam-run "$game" -vr -vulkan "$@"
+            set -- steam-run "$game" -vr -vulkan "$@"
         fi
         ;;
 esac
 openxr=$(dirname "$(readlink -f "$0")")/pimax-openxr
 exec @tools@/bin/pimax-session "${limit[@]}" -- \
-    "${display[@]}" "$openxr" -- "$@"
+    "${display[@]}" "$openxr" -- @tools@/bin/pimax-audio "$@"

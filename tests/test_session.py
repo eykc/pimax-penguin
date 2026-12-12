@@ -59,9 +59,8 @@ class SessionTest(unittest.TestCase):
         ]:
             cmd = subprocess.check_output([self.generic, *app], cwd=self.build, env=self.env, text=True).splitlines()
             self.assertFalse(any("RuntimeMaxSec=" in arg for arg in cmd))
-            expected = ["--", *app, *flags]
+            expected = ["--", str(ROOT / "bin/pimax-audio"), *app, *flags]
             self.assertEqual(cmd[-len(expected):], expected)
-            self.assertFalse(any(arg.endswith("/pimax-audio") for arg in cmd))
 
     def test_generic_launcher_adapts_the_packaged_game(self):
         option = "-Example=two words"

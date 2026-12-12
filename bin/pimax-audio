@@ -34,10 +34,32 @@ def wait_for_microphone(timeout=5):
         time.sleep(min(0.25, remaining))
 
 
+def is_headset(port):
+    return port.get("properties", {}).get("device.product.name", "").splitlines()[:1] == ["Pimax"]
+
+
 def speaker(cards, sinks):
-    ports = {(card["name"], port) for card in cards for port, info in card["ports"].items()
-             if info.get("properties", {}).get("device.product.name", "").splitlines()[:1] == ["Pimax"]}
+    ports = {(card["name"], port) for card in cards for port, info in card["ports"].items() if is_headset(info)}
     return next((s for s in sinks if (s["properties"].get("device.name"), s["active_port"]) in ports), None)
+
+
+def claim_speaker(undo):
+    """Give the headset an output and make it the default, noting how to put both back."""
+    cards = listing("cards")
+    # A card plays one profile at a time. A monitor on the same GPU keeps it off the headset.
+    for card in cards:
+        for port in card["ports"].values():
+            profiles = port.get("profiles", [])
+            stereo = next((name for name in profiles if "stereo" in name), None)
+            if is_headset(port) and stereo and card["active_profile"] not in profiles:
+                if subprocess.run([PACTL, "set-card-profile", card["name"], stereo]).returncode == 0:
+                    undo.append([PACTL, "set-card-profile", card["name"], card["active_profile"]])
+    # Desktop volume keys and the headset's own buttons change the default output.
+    sink = speaker(cards, listing("sinks"))
+    default = subprocess.run([PACTL, "get-default-sink"], capture_output=True, text=True).stdout.strip()
+    if sink and default and default != sink["name"]:
+        if subprocess.run([PACTL, "set-default-sink", sink["name"]]).returncode == 0:
+            undo.append([PACTL, "set-default-sink", default])
 
 
 def route(client_id, microphone):
@@ -66,14 +88,17 @@ def main():
     tag = str(os.getpid())
     props = os.environ.get("PULSE_PROP", "")
     env = dict(os.environ, PULSE_SOURCE=microphone, PULSE_PROP=f"{props} pimax.session={tag}".strip())
+    undo = []
     # The DP sink may appear several seconds after a game opens its SDL stream.
     with subprocess.Popen([PACTL, "subscribe"], env=dict(os.environ, LC_ALL="C"),
                           stdout=subprocess.PIPE, text=True) as events:
         def follow():
             try:
+                claim_speaker(undo)
                 route(tag, microphone)
                 for event in events.stdout:
                     if "remove" not in event and any(k in event for k in ("on sink", "on source", "on card")):
+                        claim_speaker(undo)
                         route(tag, microphone)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"pimax-audio: {error}", file=sys.stderr)
@@ -90,6 +115,8 @@ def main():
         finally:
             events.terminate()
             worker.join(timeout=5)
+            for command in reversed(undo):
+                subprocess.run(command)
 
 
 if __name__ == "__main__":
