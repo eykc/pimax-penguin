@@ -2,7 +2,9 @@
 """Run a headset session in the desktop user's systemd scope."""
 
 import argparse
-import os
+import signal
+import subprocess
+import sys
 
 
 def main():
@@ -17,17 +19,24 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("supply an application command")
-    properties = []
+    properties = ["--property=TimeoutStopSec=2s"]
     if not args.until_exit:
         seconds = 45 if args.seconds is None else args.seconds
         if seconds < 3:
             parser.error("supply a deadline of at least 3 seconds")
-        properties = [f"--property=RuntimeMaxSec={seconds - 2}s", "--property=TimeoutStopSec=2s"]
+        properties.append(f"--property=RuntimeMaxSec={seconds - 2}s")
     # The manager owns the whole cgroup even if the terminal or agent disappears.
     # A scope inherits the caller's graphics and audio environment.
-    os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "--quiet", "--collect",
-              "--unit=pimax-session", *properties, "--expand-environment=no", "--", *command])
+    session = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                                "--unit=pimax-session", *properties, "--expand-environment=no", "--", *command])
+    # Ctrl+C reaches the app too. Outlive it to end the session.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, lambda signum, frame: session.terminate())
+    code = session.wait()
+    # An app can hang while it closes the headset. End what it left, so the next session can start.
+    subprocess.run(["systemctl", "--user", "stop", "pimax-session.scope"], stderr=subprocess.DEVNULL)
+    return code if code >= 0 else 128 - code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

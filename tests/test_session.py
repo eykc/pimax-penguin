@@ -28,6 +28,10 @@ class SessionTest(unittest.TestCase):
             "printf '%s\\n' \"$@\"\n"
         )
         manager.chmod(0o755)
+        self.stopped = fake_bin / "stopped"
+        control = fake_bin / "systemctl"
+        control.write_text(f"#!/bin/sh\necho \"$@\" > {self.stopped}\n")
+        control.chmod(0o755)
         steam = fake_bin / "steam-run"
         steam.write_text("#!/bin/sh\nexit 0\n")
         steam.chmod(0o755)
@@ -47,6 +51,10 @@ class SessionTest(unittest.TestCase):
                 self.assertIn("--unit=pimax-session", cmd)
                 self.assertIn(f"--property=RuntimeMaxSec={seconds - 2}s", cmd)
                 self.assertIn("--property=TimeoutStopSec=2s", cmd)
+
+    def test_whatever_the_app_leaves_behind_is_stopped_when_it_exits(self):
+        subprocess.check_call([ROOT / "bin/pimax-session", "--", "true"], env=self.env, stdout=subprocess.DEVNULL)
+        self.assertEqual(self.stopped.read_text(), "--user stop pimax-session.scope\n")
 
     def test_options_in_either_order_reach_the_session_and_the_audio_helper(self):
         for options in (["--audio", "bt", "--seconds", "50"], ["--seconds", "50", "--audio", "bt"]):

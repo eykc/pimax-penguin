@@ -65,6 +65,9 @@ including headless OpenXR checks that can wake the display.
 pimax-run --seconds 45 hello_xr -g Vulkan2
 ```
 
+When the app's launcher exits, `pimax-run` ends the whole session, so a
+part of the app that hangs while closing cannot block the next launch.
+
 The deadline includes startup. Quit as soon as the check finishes;
 confirm the app exited and headset scanout stopped. To stop a launched
 session from another terminal, use its systemd scope.
