@@ -10,10 +10,12 @@ dashboard shows headset, controller, battery and tracking status.
 [Run OpenXR apps and Unreal Editor](docs/apps.md) ·
 [Register the SteamVR driver](runtime/readme.md#steamvr)
 
-Earlier builds produced Dream Air lens output on AMD. The new gaze and
-room viewers have passed software-rendered OpenXR tests. Their on-headset
-checks, NVIDIA lens output, SteamVR gameplay and pickup wake are still
-open. Use the timed stereo check below for a first session.
+Earlier builds produced Dream Air lens output on AMD. An RTX 4080 lights
+both lenses, and its right lens needs a driver patch that is not yet
+confirmed on a headset. [NVIDIA cards](integration/readme.md#nvidia-cards)
+The new gaze and room viewers have passed software-rendered OpenXR tests.
+Their on-headset checks, SteamVR gameplay and pickup wake are still open.
+Use the timed stereo check below for a first session.
 
 ## Check the lenses
 

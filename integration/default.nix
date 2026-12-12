@@ -12,6 +12,13 @@
     description = "Patch the kernel to mark the Dream Air as a non-desktop display for leasing.";
   };
 
+  options.hardware.pimax.nvidiaPatches = lib.mkOption {
+    type = lib.types.listOf lib.types.path;
+    default = [ ./nvidia-dual-head.patch ];
+    readOnly = true;
+    description = "Patches for NVIDIA's open kernel modules. Add them to your driver's patchesOpen.";
+  };
+
   config = {
     # The mainboard drops off USB about every five seconds if its IMU queue fills.
     # Remove this parameter once the host kernel ships ALWAYS_POLL for 34a4:0044.

@@ -39,6 +39,21 @@ kernel. Check the headset's `non-desktop` property with `drm_info` in a
 working session. Wayland direct display needs the compositor to lease
 the headset connector.
 
+## NVIDIA cards
+
+An RTX 40-series or older card drives the headset as two display heads.
+NVIDIA's open kernel modules then show the left eye's picture in both
+lenses. The module lists the fix in `hardware.pimax.nvidiaPatches`. Add
+it to your driver's `patchesOpen`, rebuild and restart.
+[Upstream fix](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1401)
+
+```nix
+hardware.nvidia.package = config.boot.kernelPackages.nvidiaPackages.mkDriver {
+  # Your driver's version and hashes go here.
+  patchesOpen = config.hardware.pimax.nvidiaPatches;
+};
+```
+
 ## Verify after boot
 
 Run these commands from the active desktop session with the headset

@@ -1,0 +1,21 @@
+An RTX 40-series or older card drives the Dream Air as two heads. In Vulkan
+direct mode the second head started at the left edge too, so the right lens
+showed the left eye's picture. Start each head at its own section.
+Upstream submission: https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1401
+
+--- a/src/nvidia-modeset/src/nvkms-evo.c
++++ b/src/nvidia-modeset/src/nvkms-evo.c
+@@ -4553,8 +4553,10 @@
+ 
+     /*
+-     * Specify safe default values of 0 for viewPortPointIn x and y; these
+-     * may be changed when panning out of band of a modeset.
++     * Specify default values for viewPortPointIn x and y; these may be
++     * changed when panning out of band of a modeset.
+      */
+-    EvoSetViewportPointIn(pDispEvo, head, 0 /* x */, 0 /* y */, updateState);
++    EvoSetViewportPointIn(pDispEvo, head,
++                          pViewPort->in.width * pHeadState->mergeHeadSection,
++                          0 /* y */, updateState);
+ }
+ 
