@@ -1,0 +1,12 @@
+# Device IDs and the interface number live on different USB ancestors.
+# Each rule's ATTRS matches must apply to a single ancestor.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="34a4", ATTRS{idProduct}=="0044", ENV{.PIMAX_DREAM_AIR}="1"
+# IF0 controls the board. IF1–3 must be polled throughout a display session.
+SUBSYSTEM=="hidraw", ENV{.PIMAX_DREAM_AIR}=="1", ATTRS{bInterfaceNumber}=="0[0-3]", TAG+="uaccess"
+
+# The display receiver's first HID interface streams panel status.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="34a4", ATTRS{idProduct}=="0043", ENV{.PIMAX_DISPLAY_BRIDGE}="1"
+SUBSYSTEM=="hidraw", ENV{.PIMAX_DISPLAY_BRIDGE}=="1", ATTRS{bInterfaceNumber}=="00", TAG+="uaccess"
+
+# Applications requesting gaze open this headset's EyeChip through libusb.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2104", ATTR{idProduct}=="0561", ATTR{product}=="EyeChip", TAG+="uaccess"

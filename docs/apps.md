@@ -1,0 +1,70 @@
+# Run OpenXR applications
+
+From the graphical desktop, use `pimax-run` to launch one application
+with Penguin's OpenXR runtime. The app owns the headset until it exits.
+
+```sh
+pimax-run hello_xr -g Vulkan2
+```
+
+## Unreal
+
+From the packaged build directory, pass the game's Linux launcher to
+Penguin. Replace `MyGame` with the name from your build.
+
+```sh
+pimax-run ./Linux/MyGame.sh
+```
+
+For a staged Unreal build, Penguin recognizes the adjacent
+`MyGame/Binaries/Linux` directory, routes the headset audio and runs
+the game through the host's `steam-run`. The speakers use DisplayPort
+and the microphone uses USB.
+
+For VR Preview, enable Unreal's OpenXR plugin and launch the Editor
+with your project. If your system supplies a `ue` project launcher,
+the second form works from the directory containing the project.
+
+```sh
+pimax-run UnrealEditor ./MyGame.uproject
+```
+
+```sh
+pimax-run ue .
+```
+
+Choose **Play → VR Preview**. Stop exits that preview. Close the Editor
+to release the headset for a different app. Enable OpenXR Hand Tracking
+and OpenXR Eye Tracker in projects that use those extensions.
+[Hand tracking](../runtime/hand-tracking/readme.md) ·
+[Eye tracking](eyes.md)
+
+For a saved floor, run room setup once while wearing the headset.
+During a subsequent launch, look at features you scanned and check for
+**floor applied** in the dashboard. [Room setup](room-setup.md)
+
+## OLED sleep and bounded tests
+
+During attended OpenXR sessions the driver requests panel standby after
+180 seconds of stillness and requests wake on headset motion. Tracking and
+the application keep running. `PIMAX_SCREEN_OFF_TIMEOUT` sets the idle
+time in seconds. Set a separate session deadline for unattended tests,
+including headless OpenXR checks that can wake the display.
+
+```sh
+pimax-run --seconds 45 hello_xr -g Vulkan2
+```
+
+The deadline includes startup. Quit as soon as the check finishes;
+confirm the app exited and headset scanout stopped. To stop a launched
+session from another terminal, use its systemd scope.
+
+```sh
+systemctl --user stop pimax-session.scope
+```
+
+To check sleep and wake with a wearer, close other VR apps, rest the
+headset on a stable surface and run `pimax-check-panel-sleep`. Wait for
+**Pick up the headset**, then lift and turn it. The tool checks the
+bridge's panel state and ends the session. Headset motion alone cannot
+tell whether someone is wearing it.

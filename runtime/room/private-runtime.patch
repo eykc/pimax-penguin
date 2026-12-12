@@ -1,0 +1,329 @@
+--- a/src/xrt/drivers/pimax_p3c/src/config.rs
++++ b/src/xrt/drivers/pimax_p3c/src/config.rs
+@@ -18,8 +18,12 @@
+ 
+ pub fn path(relative: impl AsRef<Path>) -> io::Result<PathBuf> {
+-    CONFIG_DIR
+-        .as_ref()
+-        .map(|dir| dir.join(relative))
+-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config directory"))
++    let dir = CONFIG_DIR.as_ref().ok_or_else(|| io::Error::other("no config directory"))?;
++    let relative = relative.as_ref();
++    for cache in ["calibration", "display"] {
++        if relative.starts_with(cache) {
++            crate::private_config::protect_cache(&dir.join(cache))?;
++        }
++    }
++    Ok(dir.join(relative))
+ }
+ 
+@@ -46,15 +50,8 @@
+ pub fn write(relative: impl AsRef<Path>, contents: &[u8]) -> io::Result<()> {
+     let path = path(relative)?;
+-    if let Some(parent) = path.parent() {
+-        fs::create_dir_all(parent).map_err(|e| with_path(parent, e))?;
+-    }
+-    let mut tmp = path.clone().into_os_string();
+-    tmp.push(format!(".tmp{}", std::process::id()));
+-    let tmp = PathBuf::from(tmp);
+-    fs::write(&tmp, contents).map_err(|e| with_path(&tmp, e))?;
+-    fs::rename(&tmp, &path).map_err(|e| {
+-        let _ = fs::remove_file(&tmp);
+-        with_path(&path, e)
+-    })
++    let parent = path.parent().ok_or_else(|| io::Error::other("missing config directory"))?;
++    fs::create_dir_all(parent)?;
++    let stage = crate::private_config::ConfigDir::new(parent)?;
++    fs::rename(stage.write("data", contents)?, &path).map_err(|e| with_path(&path, e))
+ }
+ 
+--- a/src/xrt/drivers/pimax_p3c/src/device/anchor.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/anchor.rs
+@@ -19,4 +19,5 @@
+ use monado_sys::{xrt_pose, xrt_space_relation};
+ use std::fs::{File, OpenOptions};
++use std::os::unix::fs::OpenOptionsExt;
+ use std::io::{Read, Seek, SeekFrom, Write};
+ use std::path::PathBuf;
+@@ -30,9 +31,9 @@
+ const SLOT: usize = 40;
+ 
+-fn env_path(key: &str, default: &str) -> PathBuf {
+-    std::env::var_os(key)
+-        .filter(|v| !v.is_empty())
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| crate::util::runtime_dir().join(default))
++fn env_path(key: &str, dir: &std::path::Path, default: &str) -> Option<PathBuf> {
++    match std::env::var_os(key).filter(|v| !v.is_empty()) {
++        Some(path) => crate::runtime_dir::private_file(path.into()).map_err(|e| warn!("{key}: {e}")).ok(),
++        None => Some(dir.join(default)),
++    }
+ }
+ 
+@@ -106,4 +107,5 @@
+             .write(true)
+             .create(true)
++            .mode(0o600)
+             .truncate(false)
+             .open(path)
+@@ -176,9 +178,12 @@
+             return None;
+         }
+-        let offset_path = env_path("PIMAX_ANCHOR_FILE", "pimax-anchor.offset");
+-        let ring_path = env_path("PIMAX_ANCHOR_HEAD_FILE", "pimax-anchor.head");
++        let dir = crate::util::runtime_dir().map_err(|e| warn!("room anchor disabled: {e}")).ok()?;
++        let offset_path = env_path("PIMAX_ANCHOR_FILE", &dir, "pimax-anchor.offset")?;
++        let ring_path = env_path("PIMAX_ANCHOR_HEAD_FILE", &dir, "pimax-anchor.head")?;
+         let ring = HeadRing::open(&ring_path)?;
+         let _ = std::fs::remove_file(&offset_path); // a fresh SLAM world makes an old offset wrong
+-        let _ = std::fs::remove_file(crate::util::runtime_dir().join("pimax-p3c/calibration.json"));
++        if let Ok(dir) = crate::private_config::runtime_state() {
++            let _ = std::fs::remove_file(dir.join("calibration.json"));
++        }
+         Some(Anchor {
+             offset_path,
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/passthrough.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/passthrough.rs
+@@ -12,4 +12,5 @@
+ use pimax_protocol::calibration::SlamCalibration;
+ use std::fs::{File, OpenOptions};
++use std::os::unix::fs::OpenOptionsExt;
+ use std::os::unix::fs::FileExt;
+ use std::path::PathBuf;
+@@ -154,10 +155,5 @@
+ impl PassthroughSink {
+     pub fn open(calibration: Option<&SlamCalibration>, display_in_imu: xrt_pose) -> Option<Self> {
+-        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
+-        let dir = PathBuf::from(runtime_dir).join("pimax-p3c");
+-        if let Err(e) = std::fs::create_dir_all(&dir) {
+-            warn!("passthrough: failed to create {}: {e}", dir.display());
+-            return None;
+-        }
++        let dir = crate::private_config::runtime_state().map_err(|e| warn!("passthrough disabled: {e}")).ok()?;
+         let path = dir.join("passthrough.shm");
+         let file = OpenOptions::new()
+@@ -165,4 +161,5 @@
+             .write(true)
+             .create(true)
++            .mode(0o600)
+             .truncate(true)
+             .open(&path)
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/tap.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/tap.rs
+@@ -23,4 +23,5 @@
+ use pimax_protocol::camera::{CAM_H, CAM_W, N_CAMS};
+ use std::fs::{File, OpenOptions};
++use std::os::unix::fs::OpenOptionsExt;
+ use std::io::{Seek, SeekFrom, Write};
+ use std::path::PathBuf;
+@@ -31,9 +32,9 @@
+ const SLOTS: usize = 8;
+ 
+-fn path() -> PathBuf {
+-    std::env::var_os("PIMAX_ROOMMAP_FRAMES_FILE")
+-        .filter(|v| !v.is_empty())
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| runtime_dir().join("p3c-cam.frames"))
++fn path(dir: &std::path::Path) -> Option<PathBuf> {
++    match std::env::var_os("PIMAX_ROOMMAP_FRAMES_FILE").filter(|v| !v.is_empty()) {
++        Some(path) => crate::runtime_dir::private_file(path.into()).map_err(|e| warn!("frame output: {e}")).ok(),
++        None => Some(dir.join("p3c-cam.frames")),
++    }
+ }
+ 
+@@ -54,12 +55,13 @@
+             return None;
+         }
+-        let rig = recall::write_rig(calibration?, display_in_imu).map_err(|e| warn!("room rig: {e}")).ok()?;
++        let dir = runtime_dir().map_err(|e| warn!("room capture disabled: {e}")).ok()?;
+         let p = if room.is_some() {
+-            runtime_dir().join(format!("pimax-room-{}.frames", std::process::id()))
+-        } else { path() };
++            dir.join(format!("pimax-room-{}.frames", std::process::id()))
++        } else { path(&dir)? };
+         let mut file = OpenOptions::new()
+             .read(true)
+             .write(true)
+             .create(true)
++            .mode(0o600)
+             .truncate(false)
+             .open(&p)
+@@ -84,4 +86,5 @@
+         file.seek(SeekFrom::Start(0)).ok()?;
+         file.write_all(&hdr).ok()?;
++        let rig = recall::write_rig(calibration?, display_in_imu).map_err(|e| warn!("room rig: {e}")).ok()?;
+         info!("room-map frame tap: {}", p.display());
+         Some(FrameTap { file, seq: 1, frames: p, rig, room, matcher: None, gate: Default::default() })
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
+@@ -25,10 +25,7 @@
+ impl StatusFile {
+     pub(super) fn new(model: &'static str, serial: &str, info: DeviceInfo, refresh_hz: u8) -> Option<Self> {
+-        let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) else {
+-            warn!("XDG_RUNTIME_DIR is not set; not writing the status file");
+-            return None;
+-        };
++        let dir = crate::private_config::runtime_state().map_err(|e| warn!("status file disabled: {e}")).ok()?;
+         Some(Self {
+-            dir: PathBuf::from(runtime_dir).join("pimax-p3c"),
++            dir,
+             model,
+             serial: serial.to_owned(),
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/tap_passthrough.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/tap_passthrough.rs
+@@ -124,7 +124,5 @@
+ 
+ fn pid_file_path() -> Option<PathBuf> {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .filter(|d| !d.is_empty())
+-        .map(|d| PathBuf::from(d).join("pimax-p3c/passthrough.pid"))
++    Some(crate::private_config::runtime_state().ok()?.join("passthrough.pid"))
+ }
+ 
+--- a/src/xrt/drivers/pimax_p3c/src/device/slam/basalt.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/slam/basalt.rs
+@@ -2,5 +2,6 @@
+ use std::ffi::CString;
+ use std::path::PathBuf;
+-use std::{fs, io, process};
++use std::{fs, io};
++use crate::private_config::ConfigDir;
+ use monado_sys::math::pose_from_isometry;
+ use monado_sys::{t_camera_distortion_model, t_slam_calibration};
+@@ -8,5 +9,5 @@
+ const VIO_CONFIG: &str = include_str!("basalt_vio_config.json");
+ pub struct ConfigFiles {
+-    dir: PathBuf,
++    _dir: ConfigDir,
+     unified: CString,
+ }
+@@ -15,17 +16,10 @@
+     pub fn write(calib: &t_slam_calibration) -> io::Result<Self> {
+         let calib_json = calibration_json(calib).map_err(io::Error::other)?;
+-        let dir = std::env::temp_dir().join(format!("pimax-basalt-{}", process::id()));
+-        fs::create_dir_all(&dir)?;
+-        let mut files = Self { dir, unified: CString::default() };
+-
+-        let calib_path = files.dir.join("calibration.json");
+-        let vio_path = files.dir.join("vio_config.json");
+-        let unified_path = files.dir.join("basalt.toml");
++        let runtime = crate::util::runtime_dir()?;
++        let dir = ConfigDir::new(&runtime)?;
+         let calib_pretty = serde_json::to_string_pretty(&calib_json)?;
+-        fs::write(&calib_path, &calib_pretty)?;
+-        let rt_dir = crate::util::runtime_dir().join("pimax-p3c");
+-        if fs::create_dir_all(&rt_dir).is_ok() {
+-            let tmp = rt_dir.join("calibration.json.tmp");
+-            if fs::write(&tmp, &calib_pretty).is_ok() {
++        let calib_path = dir.write("calibration.json", &calib_pretty)?;
++        if let Ok(rt_dir) = crate::private_config::runtime_state() {
++            if let Ok(tmp) = dir.write("published.json", &calib_pretty) {
+                 let _ = fs::rename(&tmp, rt_dir.join("calibration.json"));
+             }
+@@ -45,5 +39,5 @@
+             _ => VIO_CONFIG.to_string(),
+         };
+-        fs::write(&vio_path, &vio_config)?;
++        let vio_path = dir.write("vio_config.json", &vio_config)?;
+         // Basalt defaults num-threads to 1 if omitted, starving 4-camera pyramid + optical flow + VIO.
+         let threads: u32 = std::env::var("PIMAX_BASALT_THREADS")
+@@ -52,7 +46,7 @@
+             .unwrap_or(4)
+             .min(16);
+-        fs::write(
+-            &unified_path,
+-            format!("cam-calib = {calib_path:?}\nconfig-path = {vio_path:?}\nnum-threads = {threads}\n"),
++        let unified_path = dir.write(
++            "basalt.toml",
++            &format!("cam-calib = {calib_path:?}\nconfig-path = {vio_path:?}\nnum-threads = {threads}\n"),
+         )?;
+ 
+@@ -60,28 +54,24 @@
+         if let Some(save) = std::env::var_os("PIMAX_BASALT_SAVE") {
+             let save = PathBuf::from(save);
+-            let _ = fs::create_dir_all(&save);
+-            let _ = fs::copy(&calib_path, save.join("calibration.json"));
+-            let _ = fs::copy(&vio_path, save.join("vio_config.json"));
+-            let _ = fs::write(
+-                save.join("basalt.toml"),
+-                format!(
+-                    "cam-calib = {:?}\nconfig-path = {:?}\nnum-threads = {threads}\n",
+-                    save.join("calibration.json"),
+-                    save.join("vio_config.json"),
+-                ),
+-            );
++            use std::os::unix::fs::DirBuilderExt;
++            let export = || -> io::Result<()> {
++                fs::DirBuilder::new().recursive(true).mode(0o700).create(&save)?;
++                crate::runtime_dir::private_file(save.join("basalt.toml"))?;
++                let stage = ConfigDir::new(&save)?;
++                let settings = format!("cam-calib = {:?}\nconfig-path = {:?}\nnum-threads = {threads}\n",
++                                       save.join("calibration.json"), save.join("vio_config.json"));
++                for (name, contents) in [("calibration.json", &calib_pretty), ("vio_config.json", &vio_config), ("basalt.toml", &settings)] {
++                    fs::rename(stage.write(name, contents)?, save.join(name))?;
++                }
++                Ok(())
++            };
++            if let Err(e) = export() { warn!("Basalt config export: {e}"); }
+         }
+-        files.unified = CString::new(unified_path.into_os_string().into_encoded_bytes()).map_err(io::Error::other)?;
+-        Ok(files)
++        let unified = CString::new(unified_path.into_os_string().into_encoded_bytes()).map_err(io::Error::other)?;
++        Ok(Self { _dir: dir, unified })
+     }
+ 
+     pub fn unified(&self) -> &CString {
+         &self.unified
+-    }
+-}
+-
+-impl Drop for ConfigFiles {
+-    fn drop(&mut self) {
+-        let _ = fs::remove_dir_all(&self.dir);
+     }
+ }
+--- a/src/xrt/drivers/pimax_p3c/src/device/slam/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/slam/mod.rs
+@@ -35,6 +35,6 @@
+                 }
+                 Err(e) => {
+-                    warn!("could not write Basalt's config, running it on its defaults: {e}");
+-                    None
++                    warn!("SLAM calibration unavailable: {e}");
++                    return None;
+                 }
+             }
+--- a/src/xrt/drivers/pimax_p3c/src/lib.rs
++++ b/src/xrt/drivers/pimax_p3c/src/lib.rs
+@@ -12,4 +12,6 @@
+ mod builder;
+ mod util;
++mod runtime_dir;
++mod private_config;
+ mod live;
+ 
+--- a/src/xrt/drivers/pimax_p3c/src/live.rs
++++ b/src/xrt/drivers/pimax_p3c/src/live.rs
+@@ -49,7 +49,5 @@
+ 
+ fn path() -> Option<std::path::PathBuf> {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .filter(|d| !d.is_empty())
+-        .map(|d| std::path::PathBuf::from(d).join("pimax-p3c/settings.json"))
++    Some(crate::private_config::runtime_state().ok()?.join("settings.json"))
+ }
+ 
+--- a/src/xrt/drivers/pimax_p3c/src/util.rs
++++ b/src/xrt/drivers/pimax_p3c/src/util.rs
+@@ -56,10 +56,5 @@
+ }
+ 
+-pub fn runtime_dir() -> std::path::PathBuf {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .filter(|v| !v.is_empty())
+-        .map(std::path::PathBuf::from)
+-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+-}
++pub use crate::runtime_dir::runtime_dir;
+ 
+ pub fn now_ns() -> i64 {

@@ -1,0 +1,177 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/mod.rs
+@@ -7,6 +7,7 @@
+ mod extras;
+ pub mod kvstore;
+ mod log;
++pub(crate) mod panel_sleep;
+ mod status_file;
+ pub(crate) mod status;
+ pub(crate) mod tap_passthrough;
+--- a/src/xrt/drivers/pimax_p3c/src/device/tracking.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/tracking.rs
+@@ -37,6 +37,7 @@
+     pub camera_settings: CameraSettings,
+     pub brightness: Mutex<u8>,
+     pub hmd_status: Mutex<Option<Latest<HmdStatus>>>,
++    pub panel_sleep: OnceLock<Mutex<crate::device::session::panel_sleep::PanelSleep>>,
+     pub controller_status: [Mutex<Option<Latest<ControllerStatus>>>; 2],
+     /// Last reported controller battery percent (0..=100), or `u8::MAX` if unknown.
+     pub controller_battery_percent: [AtomicU8; 2],
+@@ -57,6 +58,7 @@
+             camera_settings: CameraSettings::default(),
+             brightness: Mutex::new(0),
+             hmd_status: Mutex::new(None),
++            panel_sleep: OnceLock::new(),
+             controller_status: [Mutex::new(None), Mutex::new(None)],
+             controller_battery_percent: [AtomicU8::new(u8::MAX), AtomicU8::new(u8::MAX)],
+             controller_haptic_queue: Mutex::new(ArrayDeque::new()),
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/bringup.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/bringup.rs
+@@ -160,6 +160,7 @@
+     log_thread: Option<JoinHandle<()>>,
+     stop: Arc<AtomicBool>,
+     upscale_supported: bool,
++    dream_air: bool,
+ }
+
+ pub fn bring_up(interfaces: Interfaces, identity: &Identity) -> BringUp {
+@@ -220,6 +221,7 @@
+             log_thread,
+             stop,
+             upscale_supported: !model.is_crystal_super(),
++            dream_air: matches!(model, PimaxP3CHmdDisplay::DreamAir),
+         },
+     }
+ }
+@@ -265,7 +267,23 @@
+             log_thread,
+             stop,
+             upscale_supported,
++            dream_air,
+         } = self;
++
++        if dream_air && required_rate != 0 {
++            use super::panel_sleep::{PanelSleep, DEFAULT_SECONDS};
++            let seconds = std::env::var("PIMAX_SCREEN_OFF_TIMEOUT").ok().map_or(DEFAULT_SECONDS, |value| {
++                value.parse::<u32>().unwrap_or_else(|_| {
++                    warn!("PIMAX_SCREEN_OFF_TIMEOUT={value}: expected seconds; using {DEFAULT_SECONDS}");
++                    DEFAULT_SECONDS
++                })
++            });
++            if seconds != 0 {
++                let sleep = PanelSleep::new(seconds, crate::util::now_ns());
++                let _ = tracking.panel_sleep.set(std::sync::Mutex::new(sleep));
++                info!("Dream Air screen idle timeout: {seconds} s");
++            }
++        }
+
+         let hmd_status_thread =
+             StatusSession::spawn_thread(hmd_status_stream, tracking.clone(), stop.clone());
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status.rs
+@@ -296,6 +296,17 @@
+         trace!("received HMD status: {device_ns} => {host_ns}");
+         log_controller_diag(now_ns());
+
++        if let Some(sleep) = tracking.panel_sleep.get() {
++            let mut sleep = sleep.lock().unwrap();
++            let now = now_ns();
++            for sample in self.imu {
++                let at = host_ns + (sample.timestamp_us as i64 * 1000) - device_ns;
++                if (-20_000_000..=100_000_000).contains(&(now - at)) {
++                    sleep.observe(at, sample.gyro, sample.accel);
++                }
++            }
++        }
++
+         if tracking.slam_frames_started.load(Ordering::Relaxed)
+             && let Some(slam) = tracking.slam.get()
+         {
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/video.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/video.rs
+@@ -28,9 +28,9 @@
+
+ // The full Dream Air handles the OLED power request on its mainboard,
+ // independently of the video receiver's stream and refresh controls.
+-struct DreamAirPanelOn;
++pub(super) struct DreamAirPanelPower(pub(super) bool);
+
+-impl Command for DreamAirPanelOn {
++impl Command for DreamAirPanelPower {
+     const ID: u8 = 0x29;
+
+     fn cmd_opt(&self) -> PimaxSubDevice {
+@@ -38,7 +38,7 @@
+     }
+
+     fn write_payload(&self, out: &mut Vec<u8>) {
+-        out.push(1);
++        out.push(u8::from(self.0));
+     }
+ }
+
+@@ -51,7 +51,7 @@
+     }
+     sleep(Duration::from_secs(6));
+     if matches!(model, PimaxP3CHmdDisplay::DreamAir) {
+-        cmd.send(&DreamAirPanelOn)?;
++        cmd.send(&DreamAirPanelPower(true))?;
+         debug!("Requested Dream Air OLED power");
+     }
+     let rate_hz = super::refresh_hz(model);
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/command.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/command.rs
+@@ -77,6 +77,44 @@
+         }
+     }
+
++    // Windows uses the same 0x29 command for a power-button sleep or wake. Both
++    // replies have a one-byte success payload and CRC, independent of physical scanout.
++    fn request_panel_power(&mut self, on: bool) -> Result<(), Error> {
++        use super::video::DreamAirPanelPower;
++        use pimax_protocol::cmd::Command;
++        if self.stopping() { return Err(Error::NoMatchingResult); }
++        self.cmd.send(&DreamAirPanelPower(on))?;
++        let sent = Instant::now();
++        while !self.stopping() && sent.elapsed() < Duration::from_millis(150) {
++            self.beat()?;
++            match self.cmd.read_result(CMD_POLL_MS) {
++                Ok(Some(reply)) if reply.cmd_id == DreamAirPanelPower::ID &&
++                    reply.cmd_opt == PimaxSubDevice::Hmd as u8 => {
++                    return if reply.crc_ok && reply.payload == [1] { Ok(()) }
++                        else { Err(Error::UnexpectedPayload(reply.payload)) };
++                }
++                Ok(_) | Err(Error::MalformedResult(_)) => {}
++                Err(e) => return Err(e),
++            }
++        }
++        Err(Error::NoMatchingResult)
++    }
++
++    fn apply_panel_sleep(&mut self) {
++        let Some(policy) = self.tracking.panel_sleep.get() else { return };
++        let target = policy.lock().unwrap().request(crate::util::now_ns(), self.stopping(), self.bridge_panel_on());
++        let Some(on) = target else { return };
++        match self.request_panel_power(on) {
++            Ok(()) => {
++                self.tracking.panel_sleep.get().unwrap().lock().unwrap().acknowledged();
++                if on { info!("Dream Air motion: panel ON acknowledged"); }
++                else { info!("Dream Air idle: panel OFF acknowledged"); }
++            }
++            Err(e) if !self.stopping() => warn!("Dream Air panel power request (on={on}) failed: {e}"),
++            Err(_) => {}
++        }
++    }
++
+     fn apply_brightness(&mut self, brightness: u8) {
+         if let Err(e) = self.cmd.send(&CmdPanelBrightnessAdj(brightness)) {
+             warn!("Failed to apply brightness: {e}")
+@@ -135,6 +173,7 @@
+                     haptic_frame.duration_ms,
+                 ).unwrap())?
+             }
++            self.apply_panel_sleep();
+             self.idle(CMD_POLL_MS)?;
+         }
+         Ok(())

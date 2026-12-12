@@ -1,0 +1,165 @@
+--- a/src/applycmd.rs
++++ b/src/applycmd.rs
+@@ -16,14 +16,6 @@
+ }
+ 
+-fn runtime_dir() -> PathBuf {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+-}
+-
+ fn active_pid(expected: Option<u32>) -> Result<u32, String> {
+-    let ring = std::env::var_os("PIMAX_ANCHOR_HEAD_FILE")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    let ring = crate::session::path(std::env::var_os("PIMAX_ANCHOR_HEAD_FILE").map(PathBuf::from), "pimax-anchor.head")?;
+     let pid = crate::session::writer(&ring, crate::session::HEAD)?;
+     if expected.is_some_and(|expected| expected != pid) {
+@@ -72,7 +64,7 @@
+ /// Write the offset atomically to `$XDG_RUNTIME_DIR/pimax-anchor.offset`.
+ pub fn write_offset(pose: &Pose, pid: u32) -> Result<PathBuf, String> {
+-    let path = std::env::var_os("PIMAX_ANCHOR_FILE")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.offset"));
++    let path = crate::runtime_dir::private_file(crate::session::path(
++        std::env::var_os("PIMAX_ANCHOR_FILE").map(PathBuf::from), "pimax-anchor.offset",
++    )?).map_err(|e| e.to_string())?;
+     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+     std::fs::write(&tmp, offset_text(pose, pid)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+--- a/src/boundscmd.rs
++++ b/src/boundscmd.rs
+@@ -16,16 +16,7 @@
+ }
+ 
+-fn runtime_dir() -> PathBuf {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+-}
+-
+ fn ring_pid() -> Option<u32> {
+-    let b = std::fs::read(runtime_dir().join("pimax-anchor.head")).ok()?;
+-    if b.len() < 16 {
+-        return None;
+-    }
+-    Some(u32::from_le_bytes(b[12..16].try_into().ok()?))
++    let head = crate::session::path(None, "pimax-anchor.head").ok()?;
++    crate::session::writer(&head, crate::session::HEAD).ok()
+ }
+ 
+@@ -39,8 +30,5 @@
+         return Err("no Monado pid: pass --pid or start Monado with PIMAX_ANCHOR=1".into());
+     }
+-    let path = a
+-        .file
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("pimax-stage-bounds"));
++    let path = crate::session::path(a.file.clone(), "pimax-stage-bounds")?;
+     let text = format!(
+         "pimax-stage-bounds 1\npid {pid}\nsize {:.3} {:.3}\n",
+--- a/src/frames.rs
++++ b/src/frames.rs
+@@ -200,5 +200,5 @@
+ /// `ts_ns i64`, `seq u32`, pad, then the images of every camera.
+ pub fn load_shm(path: &Path, cams: usize) -> Result<Vec<Frame>, String> {
+-    let b = crate::session::snapshot(path)?;
++    let b = crate::session::snapshot(path, crate::session::CAMERAS)?;
+     if b.len() < 32 {
+         return Err(format!("{}: short header", path.display()));
+--- a/src/headring.rs
++++ b/src/headring.rs
+@@ -53,5 +53,5 @@
+ /// Load the ring; the samples are sorted by time.
+ pub fn load(path: &Path) -> Result<Vec<Sample>, String> {
+-    let b = crate::session::snapshot(path)?;
++    let b = crate::session::snapshot(path, crate::session::HEAD)?;
+     if b.len() < HDR {
+         return Err(format!("{}: short header", path.display()));
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,4 +21,5 @@
+ pub mod headring;
+ pub mod session;
++mod runtime_dir;
+ pub mod contact;
+ pub mod guide;
+--- a/src/livebuildcmd.rs
++++ b/src/livebuildcmd.rs
+@@ -34,21 +34,9 @@
+ }
+ 
+-fn runtime_dir() -> PathBuf {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+-}
+-
+ /// Run live build.
+ pub fn run(a: &Args) -> Result<(), String> {
+     let rig = calib::load(&a.calib)?;
+-    let frames_path = a
+-        .frames
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("p3c-cam.frames"));
+-    let ring_path = a
+-        .ring
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    let frames_path = crate::session::path(a.frames.clone(), "p3c-cam.frames")?;
++    let ring_path = crate::session::path(a.ring.clone(), "pimax-anchor.head")?;
+     let session = crate::session::Session::open(&frames_path, &ring_path)?;
+     let ids: Vec<usize> = rig.cams.iter().map(|c| c.id).collect();
+--- a/src/livecmd.rs
++++ b/src/livecmd.rs
+@@ -62,10 +62,4 @@
+     /// Sorted head samples.
+     pub ring: Vec<headring::Sample>,
+-}
+-
+-fn runtime_dir() -> PathBuf {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+ }
+ 
+@@ -243,12 +237,6 @@
+     let rig = calib::load(&a.calib)?;
+     let map = RoomMap::load(&a.map)?;
+-    let frames_path = a
+-        .frames
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("p3c-cam.frames"));
+-    let ring_path = a
+-        .ring
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    let frames_path = crate::session::path(a.frames.clone(), "p3c-cam.frames")?;
++    let ring_path = crate::session::path(a.ring.clone(), "pimax-anchor.head")?;
+     let fix = relocalize_live(
+         &map,
+--- a/src/setupcmd.rs
++++ b/src/setupcmd.rs
+@@ -49,20 +49,8 @@
+ }
+ 
+-fn runtime_dir() -> PathBuf {
+-    std::env::var_os("XDG_RUNTIME_DIR")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+-}
+-
+ /// Run `setup capture`.
+ pub fn capture(a: &CaptureArgs) -> Result<(), String> {
+-    let frames_path = a
+-        .frames
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("p3c-cam.frames"));
+-    let ring_path = a
+-        .ring
+-        .clone()
+-        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    let frames_path = crate::session::path(a.frames.clone(), "p3c-cam.frames")?;
++    let ring_path = crate::session::path(a.ring.clone(), "pimax-anchor.head")?;
+     // Consume the contact before relocalizing. The pose ring holds only 128 samples.
+     let raw_floor = match &a.contact {

@@ -1,0 +1,10 @@
+--- a/src/xrt/compositor/main/comp_window_peek.c
++++ b/src/xrt/compositor/main/comp_window_peek.c
+@@ -506 +506,6 @@ comp_window_peek_get_vk_instance_exts(struct u_extension_list_builder *out_required_builder)
+-	// Only initialize SDL if it hasn't been initialized yet
++	// An in-process client may already own SDL. Only probe a window for requested mirroring.
++	if (debug_get_option_window_peek() == NULL) {
++		return true;
++	}
++
++	// Only initialize SDL if it hasn't been initialized yet

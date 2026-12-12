@@ -1,0 +1,23 @@
+--- a/src/xrt/drivers/pimax_p3c/src/config.rs
++++ b/src/xrt/drivers/pimax_p3c/src/config.rs
+@@ -29,8 +29,18 @@
+ }
+ 
+ pub fn read(relative: impl AsRef<Path>) -> io::Result<String> {
+-    let path = path(relative)?;
+-    fs::read_to_string(&path).map_err(|e| with_path(&path, e))
++    let relative = relative.as_ref();
++    let path = path(relative)?;
++    match fs::read_to_string(&path) {
++        Err(e) if e.kind() == io::ErrorKind::NotFound
++            && (relative.starts_with("displays") || relative.starts_with("controllers")) =>
++        {
++            let default = Path::new(env!("PIMAX_CONFIG_DATA")).join(relative);
++            fs::read_to_string(&default).map_err(|e| with_path(&default, e))
++        }
++        Err(e) => Err(with_path(&path, e)),
++        Ok(contents) => Ok(contents),
++    }
+ }
+ 
+ /// Writes through a temporary file and a rename, so a reader never sees a half-written file.

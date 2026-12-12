@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Read the Dream Air's factory camera and IMU calibration over HID."""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import select
+import struct
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+import zlib
+
+from pimax_hid import open_interfaces
+
+
+BLOCK = 16
+HEADER = 16
+
+
+def read_block(fd, address, deadline):
+    address_le = struct.pack("<H", address)
+    request = (bytes.fromhex("00 58 07 0a 00 01") + address_le + b"\x10").ljust(65, b"\0")
+    reply_prefix = bytes.fromhex("4c 17 0a 00 01") + address_le + b"\x10"
+    for _ in range(2):
+        if time.monotonic() >= deadline:
+            break
+        if os.write(fd, request) != len(request):
+            raise OSError("incomplete calibration read request")
+        reply_deadline = min(deadline, time.monotonic() + 0.5)
+        while (remaining := reply_deadline - time.monotonic()) > 0:
+            if not select.select([fd], [], [], remaining)[0]:
+                break
+            try:
+                reply = os.read(fd, 65)
+            except BlockingIOError:
+                continue
+            if not reply:
+                raise OSError("headset disconnected while reading calibration")
+            if len(reply) == 64 and reply.startswith(reply_prefix):
+                return reply[8:8 + BLOCK]
+    raise TimeoutError(f"no calibration reply for address 0x{address:04x}")
+
+
+def read_document(block_at):
+    # The first block describes how much of the 16-bit address space to read.
+    length, = struct.unpack_from("<I", block_at(0))
+    if not 0 < length <= 0x10000 - HEADER:
+        raise ValueError("invalid compressed document length")
+    compressed = b"".join(block_at(addr) for addr in range(HEADER, HEADER + length, BLOCK))
+    inflater = zlib.decompressobj()
+    document = inflater.decompress(compressed[:length], 16 * 1024 * 1024)
+    if not inflater.eof or inflater.unused_data:
+        raise ValueError("incomplete or oversized calibration document")
+    return document
+
+
+def vector(element, name, lengths):
+    values = [float(item) for item in element.get(name, "").split()]
+    if len(values) not in lengths or not all(math.isfinite(v) for v in values):
+        raise ValueError(f"invalid {name} in {element.tag}")
+    return values
+
+
+def summary(document):
+    root = ET.fromstring(document)
+    cameras = root.findall("Camera")
+    if root.tag != "DeviceConfiguration" or sorted(cam.get("id", "") for cam in cameras) != list("0123"):
+        raise ValueError("expected factory calibration for four cameras")
+    shapes = []
+    for camera in sorted(cameras, key=lambda c: c.get("id")):
+        cal = camera.find("Calibration")
+        rig = camera.find("Rig")
+        if cal is None or rig is None:
+            raise ValueError("camera calibration or rig transform missing")
+        size = vector(cal, "size", (2,))
+        if size != [640, 480] or min(vector(cal, "focal_length", (2,))) <= 0:
+            raise ValueError("unexpected camera dimensions or focal length")
+        vector(cal, "principal_point", (2,))
+        terms = vector(cal, "radial_distortion", (4, 6))
+        vector(rig, "rowMajorRotationMat", (9,))
+        vector(rig, "translation", (3,))
+        shapes.append({"id": int(camera.get("id")), "size": [640, 480], "distortion_terms": len(terms)})
+    imu = root.find("SFConfig/Stateinit")
+    if imu is None:
+        raise ValueError("camera-to-IMU calibration missing")
+    for key in ("ombc", "tbc", "aBias", "wBias"):
+        vector(imu, key, (3,))
+    delta, = vector(imu, "delta", (1,))
+    return {"cameras": shapes, "camera_imu_offset_seconds": delta, "xml_bytes": len(document)}
+
+
+def export(document, target):
+    # Place completed data at the final name without overwriting an existing
+    # calibration. NamedTemporaryFile creates its file with mode 0600.
+    with tempfile.NamedTemporaryFile(dir=target.parent) as temp:
+        temp.write(document)
+        temp.flush()
+        os.link(temp.name, target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, metavar="FILE",
+                        help="create a private XML file in an existing directory")
+    args = parser.parse_args()
+    try:
+        # A reader on IF2 keeps the kernel polling the Dream Air during the transfer.
+        with open_interfaces({2: os.O_RDONLY, 0: os.O_RDWR}) as fds:
+            control = fds[0]
+            fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + 10
+            document = read_document(lambda address: read_block(control, address, deadline))
+        result = summary(document)
+        if args.output is not None:
+            export(document, args.output)
+    except (OSError, ValueError, zlib.error, ET.ParseError) as error:
+        parser.exit(1, f"pimax-calibration: {error}\n")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

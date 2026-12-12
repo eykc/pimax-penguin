@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Read the full Dream Air's panel status from its mainboard and display bridge."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import sys
+import time
+
+from pimax_hid import open_interfaces, open_node
+
+
+def usb_device(node):
+    return (node / "device").resolve(strict=True).parent.parent
+
+
+def find_bridge(board, hidraw=Path("/sys/class/hidraw")):
+    # The K11 mainboard plugs directly into its internal hub. The display
+    # bridge may sit behind another hub in that same subtree.
+    hub = board.parent
+    if hub.name.startswith("usb"):
+        raise OSError("mainboard has no identifiable headset hub")
+    matches = []
+    for entry in hidraw.glob("hidraw*"):
+        try:
+            node = entry.resolve(strict=True)
+            device = usb_device(node)
+            if hub not in device.parents:
+                continue
+            interface = (node / "device").resolve(strict=True).parent
+            if ((device / "idVendor").read_text().strip() == "34a4"
+                    and (device / "idProduct").read_text().strip() == "0043"
+                    and (interface / "bInterfaceNumber").read_text().strip() == "00"):
+                matches.append(node)
+        except FileNotFoundError:
+            continue
+    if len(matches) != 1:
+        raise OSError(f"expected one Dream Air bridge under the mainboard hub, found {len(matches)}")
+    return matches[0]
+
+
+_ANSI = re.compile(rb"\x1b\[[0-9;]*[a-zA-Z]")
+_LINES = {
+    7: {
+        "input": rb"etp_sts\s+act_s\s+sn_check:\s*(?P<sn_check>\d+)\s+app_s:\s*(?P<app_s>\d+)\s+act_s:\s*(?P<act_s>\d+)",
+        "reported": rb"etp_sts\s+act_s:\s*(?P<act_s>\d+)",
+    },
+    6: {"reported": rb"etp_sts\s+ept_s:\s*(?P<ept_s>\d+)\s+force:\s*(?P<force>\d+)"},
+}
+
+
+def parse_line(selector, line):
+    clean = _ANSI.sub(b"", line)
+    for name, pattern in _LINES[selector].items():
+        match = re.search(rb"\b" + pattern + rb"\b", clean)
+        if match:
+            return name, {k: int(v) for k, v in match.groupdict().items()}
+    return None
+
+
+def reply_value(report, selector):
+    if len(report) == 64 and report[:5] == bytes((0x4c, 5, 0x56, 5, selector)):
+        return report[5]
+    return None
+
+
+def query(control, bridge, selector):
+    if selector not in _LINES:
+        raise ValueError("unsupported status selector")
+    request = bytes((0, 0x58, 4, 0x56, 5, selector)).ljust(65, b"\0")
+    partial = b""
+    for _ in range(2):
+        fields = {}
+        value = None
+        if os.write(control, request) != len(request):
+            raise OSError("incomplete panel status read request")
+        deadline = time.monotonic() + 1.5
+        while (remaining := deadline - time.monotonic()) > 0:
+            for fd in select.select([control, bridge], [], [], remaining)[0]:
+                try:
+                    packet = os.read(fd, 64)
+                except BlockingIOError:
+                    continue
+                if not packet:
+                    raise OSError("headset disconnected during status read")
+                if fd == control:
+                    received = reply_value(packet, selector)
+                    if received is not None:
+                        value = received
+                else:
+                    lines = (partial + packet.rstrip(b"\0")).split(b"\n")
+                    partial = lines.pop()[-1024:]
+                    for line in lines:
+                        if record := parse_line(selector, line):
+                            fields[record[0]] = record[1]
+            if value is not None and fields.keys() == _LINES[selector].keys():
+                return {"selector": selector, "reply_value": value, **fields}
+    raise TimeoutError(f"missing status reply or bridge fields for selector {selector}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    try:
+        with open_interfaces({1: os.O_RDONLY, 2: os.O_RDONLY, 3: os.O_RDONLY, 0: os.O_RDWR}) as fds:
+            control = fds[0]
+            fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            dev = os.fstat(control).st_rdev
+            node = Path("/sys/dev/char") / f"{os.major(dev)}:{os.minor(dev)}"
+            with open_node(find_bridge(usb_device(node)), os.O_RDONLY) as bridge:
+                result = [query(control, bridge, selector) for selector in (7, 6)]
+    except OSError as error:
+        parser.exit(1, f"pimax-panel-status: {error}\n")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

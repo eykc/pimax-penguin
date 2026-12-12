@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Monitor the Dream Air headset and its controllers."""
+
+import argparse
+from contextlib import ExitStack
+import curses
+import json
+import math
+import os
+from pathlib import Path
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+
+from pimax_drm import attribute, pimax_connectors
+from pimax_hid import find_interfaces, open_node
+
+
+BIN = Path(__file__).resolve().parent
+SIDES = ("left", "right")
+RUNTIME_TTL = 3  # The driver publishes once per second.
+RADIO_TTL = 5  # Unattached controllers send a radio beacon about every 2 s.
+
+
+def percent(value):
+    return value if type(value) is int and 0 <= value <= 100 else None
+
+
+def saved_room():
+    root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "monado/pimax_p3c/room"
+    try:
+        if not (root / "map.bin").is_file():
+            return {"state": "needs setup"}
+        with (root / "room-setup.toml").open("rb") as stream:
+            setup = tomllib.load(stream)
+        floor = setup["floor_y"]
+        if type(floor) not in (float, int) or not math.isfinite(floor):
+            raise ValueError("invalid floor")
+    except (OSError, ValueError, KeyError):
+        return {"state": "incomplete"}
+    area = setup.get("play_area")
+    if not (isinstance(area, list) and len(area) == 2 and
+            all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in area)):
+        area = None
+    return {"state": "saved", "estimated_play_area_m": area}
+
+
+def status_path():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.geteuid()}")
+    try:
+        meta = runtime.lstat()
+    except OSError:
+        return None
+    if (runtime.is_absolute() and stat.S_ISDIR(meta.st_mode)
+            and meta.st_uid == os.geteuid() and stat.S_IMODE(meta.st_mode) == 0o700):
+        return runtime / "pimax-p3c/status.json"
+    return None
+
+
+def runtime_status(path, now):
+    if path is None:
+        return {}, None
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_size > 65536:
+                return {}, None
+            data = json.loads(stream.read(65537))
+    except (OSError, ValueError):
+        return {}, None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return {}, None
+    if data.get("model") not in ("DreamAir", "Dream Air"):
+        return {}, None
+    updated = data.get("updated_unix_ms")
+    if type(updated) is not int or not 0 < updated <= now * 1000:
+        return {}, None
+    return data, now - updated / 1000
+
+
+def radio_reports(interface, packet):
+    if len(packet) != 64:
+        return
+    if interface == 0 and packet[0] == 0x4c:
+        for offset in (0, 16):
+            header = packet[offset + 1:offset + 5]
+            if header in (b"\x0f\x37\x02\x48", b"\x0f\x37\x03\x48"):
+                yield SIDES[header[2] - 2], "linked", percent(packet[offset + 9])
+    elif interface == 1 and packet[:3] == b"\x53\x32\x08" and packet[3] in (2, 3) and packet[4] == 0x43:
+        yield SIDES[packet[3] - 2], "streaming", percent(packet[46] & 0x7f)
+
+
+def listen(nodes, seconds, history):
+    with ExitStack() as stack:
+        # Polling the IMU keeps the main board on USB while its radio is idle.
+        fds = {i: stack.enter_context(open_node(nodes[i], os.O_RDONLY)) for i in (2, 0, 1)}
+        readers = {fds[i]: i for i in (0, 1)}
+        end = time.monotonic() + seconds
+        while (remaining := end - time.monotonic()) > 0:
+            for fd in select.select(list(readers), [], [], remaining)[0]:
+                try:
+                    frame = os.read(fd, 65)
+                except BlockingIOError:
+                    continue
+                if not frame:
+                    raise OSError("headset disconnected during radio read")
+                for side, state, battery in radio_reports(readers[fd], frame):
+                    history[side] = (time.time(), state, battery)
+
+
+def controller(side, runtime, age, history, now):
+    raw = runtime.get("controllers")
+    row = raw.get(side) if isinstance(raw, dict) else None
+    observed = []
+    if isinstance(row, dict) and type(row.get("connected")) is bool:
+        battery = percent(row.get("battery_percent")) if row["connected"] else None
+        observed.append((now - age, "runtime", "streaming" if row["connected"] else "no input", battery, RUNTIME_TTL))
+    if side in history:
+        seen, state, battery = history[side]
+        observed.append((seen, "radio", state, battery, RADIO_TTL))
+    if not observed:
+        return {"state": "unknown", "battery_percent": None, "source": None, "age_s": None}
+    seen, source, state, battery, ttl = max(observed, key=lambda entry: entry[0])
+    seconds = now - seen
+    if not 0 <= seconds <= ttl:
+        return {"state": "stale", "battery_percent": None, "last_battery_percent": battery,
+                "source": source, "age_s": round(seconds, 1)}
+    return {"state": state, "battery_percent": battery, "source": source, "age_s": round(seconds, 1)}
+
+
+def eye_status(runtime, live):
+    eye = runtime.get("eye_tracking") if live else None
+    if not isinstance(eye, dict):
+        eye = {}
+    angles = {}
+    for key in ("yaw_deg", "pitch_deg"):
+        value = eye.get(key)
+        angles[key] = value if type(value) in (int, float) and math.isfinite(value) else None
+    count = eye.get("eyes_detected")
+    return {"state": eye.get("state") or "no current reading", **angles,
+            "eyes_detected": count if type(count) is int and 0 <= count <= 2 else None}
+
+
+def eye_usb_access(sysfs=Path("/sys/bus/usb/devices"), dev=Path("/dev/bus/usb")):
+    for path in sysfs.glob("*/idVendor"):
+        usb = path.parent
+        if attribute(path) != "2104" or attribute(usb / "idProduct") != "0561":
+            continue
+        bus, number = (attribute(usb / k) for k in ("busnum", "devnum"))
+        if bus and number and bus.isdecimal() and number.isdecimal():
+            node = dev / bus.zfill(3) / number.zfill(3)
+            if node.exists():
+                return "ready" if os.access(node, os.R_OK | os.W_OK) else "needs access"
+    return "not detected"
+
+
+def snapshot(status_file, history, seconds):
+    runtime, age = runtime_status(status_file, time.time())
+    active = age is not None and age <= RUNTIME_TTL
+    note = None
+    try:
+        nodes = find_interfaces({0, 1, 2})
+        usb = "connected"
+    except FileNotFoundError:
+        nodes, usb = {}, "not detected"
+        history.clear()
+    except OSError as error:
+        nodes, usb, note = {}, "unknown", str(error)
+    if nodes and not active:
+        try:
+            listen(nodes, seconds, history)
+        except OSError as error:
+            note = f"Passive radio unavailable: {error}"
+    now = time.time()
+    runtime, age = runtime_status(status_file, now)
+    live = age is not None and age <= RUNTIME_TTL
+    try:
+        connectors = list(pimax_connectors())
+    except OSError:
+        connectors = None
+    hz = runtime.get("refresh_hz")
+    panel = runtime.get("panel_on") if live else None
+    headset = {"panel_on": panel if type(panel) is bool else None, "usb": usb, "display_connectors": connectors, "power": "wired",
+               "runtime": "live" if live else "stale" if age is not None else "unknown",
+               "runtime_age_s": round(age, 1) if age is not None else None,
+               "runtime_updated_unix_ms": runtime.get("updated_unix_ms"),
+               "refresh_hz": hz if live and type(hz) is int and hz > 0 else None}
+    eyes = eye_status(runtime, live)
+    eyes["usb"] = eye_usb_access()
+    room = saved_room()
+    if live and type(runtime.get("room_offset_applied")) is bool:
+        room["offset_applied"] = runtime["room_offset_applied"]
+    return {"headset": headset, "eyes": eyes, "room": room, "controllers": {
+        side: controller(side, runtime, age, history, now) for side in SIDES}, "note": note}
+
+
+def command(name):
+    for candidate in (BIN / name, BIN.parent / "out" / "runtime" / "bin" / name):
+        if os.access(candidate, os.X_OK):
+            return str(candidate)
+    installed = shutil.which(name)
+    if installed:
+        return installed
+    raise FileNotFoundError(f"{name} is missing. Build out/runtime or install the Pimax VR profile.")
+
+
+def action(key, status_file):
+    if key == "i":
+        return [command("pimax-eye-cameras")]
+    _, age = runtime_status(status_file, time.time())
+    if age is not None and age <= RUNTIME_TTL:
+        raise RuntimeError("Close the current headset application before setup.")
+    # A scope also covers startup, before the first runtime status is available.
+    scope = subprocess.run(["systemctl", "--user", "is-active", "pimax-session.scope"],
+                           capture_output=True, text=True, timeout=3)
+    if scope.stdout.strip() in ("active", "activating", "deactivating", "reloading"):
+        raise RuntimeError("A headset session is running. Close it before setup.")
+    if key in ("s", "f"):
+        return [command("pimax-room-setup")] + (["--floor-only"] if key == "f" else [])
+    if key in ("e", "c"):
+        return [command("pimax-eye")] + (["--calibrate"] if key == "c" else [])
+    side = {"l": "left", "r": "right"}[key]
+    return [command("pimax-session"), "--", command("pimax-pair"), side]
+
+
+def lines(data, *, one_shot=False):
+    headset = data["headset"]
+    connectors = headset["display_connectors"]
+    display = "unknown" if connectors is None else ", ".join(connectors) or "not detected"
+    runtime = headset["runtime"]
+    if runtime == "stale":
+        runtime += f" ({headset['runtime_age_s']:.0f}s ago)"
+    elif headset["refresh_hz"]:
+        runtime += f" at {headset['refresh_hz']} Hz"
+    updated = headset.get("runtime_updated_unix_ms")
+    if updated is not None:
+        stamp = time.strftime("%H:%M:%S", time.localtime(updated / 1000))
+        runtime += f"  |  last update {stamp}"
+    yield "Pimax Penguin (snapshot)" if one_shot else "Pimax Penguin"
+    yield ""
+    yield f"Dream Air  USB {headset['usb']}  |  Wired power"
+    panel = headset.get("panel_on")
+    panel_text = "" if panel is None else ("  |  OLED on" if panel else "  |  OLED off")
+    yield f"Display    {display}{panel_text}"
+    yield f"Runtime    {runtime}"
+    eyes = data["eyes"]
+    detail = ["EyeChip USB " + eyes["usb"]]
+    if eyes["eyes_detected"] is not None:
+        detail.append(f"{eyes['eyes_detected']}/2 eyes detected")
+    if eyes["yaw_deg"] is not None and eyes["pitch_deg"] is not None:
+        detail.append(f"yaw {eyes['yaw_deg']:+.0f}°  pitch {eyes['pitch_deg']:+.0f}°")
+    yield "Eyes       " + "  |  ".join([eyes["state"], *detail])
+    if eyes["usb"] == "needs access":
+        yield "           Install the Pimax udev rule and reconnect the headset to enable gaze."
+    room = data["room"]
+    area = room.get("estimated_play_area_m")
+    area_text = f"  |  estimated {area[0]:.1f} × {area[1]:.1f} m" if area else ""
+    floor = ""
+    if "offset_applied" in room and room["state"] == "saved":
+        floor = "  |  floor applied" if room["offset_applied"] else "  |  floor unconfirmed"
+    yield f"Room       {room['state']}{floor}{area_text}"
+    yield ""
+    for side, row in data["controllers"].items():
+        battery = row["battery_percent"]
+        status = row["state"]
+        if status == "stale" and row.get("last_battery_percent") is not None:
+            charge = f"last battery {row['last_battery_percent']}% ({row['age_s']:.0f}s ago)"
+        else:
+            charge = f"battery {battery}%" if battery is not None else "battery unknown"
+        yield f"{side.title():<10} {status:<10} {charge}"
+    if data["note"]:
+        yield data["note"]
+    yield ""
+    yield "[S] Set up room  [F] Fix floor     [L/R] Pair left/right"
+    yield "[E] Check gaze   [C] Calibrate gaze   [I] Eye cameras   [Q] Quit"
+    yield "Pairing: hold Menu + Y (left) or Menu + B (right) until blue flashes."
+    yield "Room setup: scan the room, touch the floor with either palm, then stand at the centre."
+
+
+def dashboard(screen, status_file):
+    history = {}
+    message = ""
+    screen.timeout(350)
+    while True:
+        data = snapshot(status_file, history, 0.35)
+        screen.erase()
+        height, width = screen.getmaxyx()
+        for y, line in enumerate([*lines(data), "", message][:height - 1]):
+            screen.addnstr(y, 0, line, max(0, width - 1), curses.A_BOLD if y == 0 else curses.A_NORMAL)
+        screen.refresh()
+        code = screen.getch()
+        key = chr(code).lower() if 0 <= code <= 127 else ""
+        if key == "q":
+            return
+        if key in ("l", "r", "s", "f", "e", "c", "i"):
+            try:
+                argv = action(key, status_file)
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    process = subprocess.run(argv, stderr=subprocess.PIPE if key == "i" else None, text=True)
+                finally:
+                    curses.reset_prog_mode()
+                    screen.clearok(True)
+                label = {"l": "Left controller pairing", "r": "Right controller pairing",
+                         "s": "Room setup", "f": "Floor adjustment", "e": "Eye check",
+                         "c": "Gaze calibration", "i": "Desktop eye cameras"}[key]
+                message = (f"{label} finished." if process.returncode == 0
+                           else f"{label} did not finish (exit {process.returncode}).")
+                if process.returncode and process.stderr:
+                    message = process.stderr.strip().splitlines()[-1].removeprefix("pimax-eye-cameras: ")
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                message = str(error)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="print one snapshot and exit")
+    args = parser.parse_args()
+    status_file = status_path()
+    if args.json or not sys.stdin.isatty() or not sys.stdout.isatty() or os.environ.get("TERM") in (None, "dumb"):
+        data = snapshot(status_file, {}, 4.5)
+        print(json.dumps(data, indent=2) if args.json else "\n".join(lines(data, one_shot=True)))
+    else:
+        try:
+            curses.wrapper(dashboard, status_file)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

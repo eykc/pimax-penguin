@@ -1,0 +1,9 @@
+# Desktop eye cameras
+
+`pimax-eye-cameras` opens a side-by-side desktop preview of the left and right eye images from a compatible MJPEG provider. The default provider address is `http://127.0.0.1:5555`. The preview lasts 45 seconds. Press **Q** or **Escape** to close it early. The viewer keeps frames in memory, opens no headset session and leaves the headset display asleep when used on its own.
+
+Use HTTPS for remote providers. The viewer accepts HTTP on loopback and follows redirects within the chosen origin.
+
+The provider must already be supplying `/eye/left` and `/eye/right`. To select another provider, pass `--source` with its base URL or set `PIMAX_EYE_IMAGE_URL` before launching the dashboard. DreamAirTracking documents both paths for its Windows BrokenEye integration. BrokenEye v1.4.0 added XR5 support. [DreamAirTracking](https://github.com/UikaMisumi/DreamAirTracking) · [BrokenEye XR5 release](https://github.com/ghostiam/BrokenEye/releases/tag/v1.4.0)
+
+The Dream Air XR5 enumerates as USB `2104:0561 EyeChip` with one vendor-specific interface and no V4L2 camera node. The PimaxSensor V4L2 device belongs to the outward-facing SLAM cameras. The native eye driver receives gaze measurements through the EyeChip bulk interface. For live eye images the viewer needs a separate MJPEG provider. OmarchyVR's documented captures contain computed gaze. Tobii's Pro SDK lists eye-image support for Spectrum and Fusion, and its Ocumen hardware matrix lists other headsets. An OEM-supported Linux XR5 image API or documented XR5 image stream would make direct local capture possible to investigate. [OmarchyVR eye captures](https://github.com/laughtt/omarchyvr/blob/main/analysis/eyetracking.md) · [Tobii Pro SDK](https://www.tobii.com/products/software/applications-and-developer-kits/tobii-pro-sdk) · [Tobii Ocumen compatibility](https://developer.tobii.com/xr/ocumen/faq/)

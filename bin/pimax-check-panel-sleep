@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Check real Dream Air panel sleep and motion wake in one OpenXR session."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN))
+from pimax_drm import DRM, pimax_connectors
+from pimax_hid import open_interfaces
+
+# The monitor uses the driver's once-per-second status heartbeat.
+monitor = runpy.run_path(str(BIN / "pimax-penguin"))
+command = monitor["command"]
+HELLO_XR = "hello_xr"
+STDBUF = "stdbuf"
+STARTUP_SECONDS = 60
+PICKUP_SECONDS = 45
+WAKE_SECONDS = 15
+SHUTDOWN_SECONDS = 5
+
+
+def check_available():
+    scope = subprocess.run(["systemctl", "--user", "is-active", "pimax-session.scope"],
+                           capture_output=True, text=True, timeout=3)
+    if scope.stdout.strip() not in ("inactive", "failed", "unknown"):
+        raise RuntimeError("Headset scope is busy or its state is unavailable.")
+    status = monitor["status_path"]()
+    if status is None:
+        raise RuntimeError("Panel checks need a private desktop runtime directory.")
+    _, age = monitor["runtime_status"](status, time.time())
+    if age is not None and age <= monitor["RUNTIME_TTL"]:
+        raise RuntimeError("Another application owns the Dream Air runtime.")
+    if any((DRM / name / "enabled").read_text().strip() == "enabled" for name in pimax_connectors()):
+        raise RuntimeError("Dream Air scanout is already active.")
+    # The mainboard can briefly re-enumerate after the previous application exits.
+    with open_interfaces({0: os.O_RDONLY, 2: os.O_RDONLY}, timeout=8):
+        pass
+
+
+class Observation:
+    def __init__(self):
+        self.focused = self.on = self.off = False
+        self.idle_ack = self.motion_ack = self.woke = False
+        self.mipi_disabled = self.sony_off = False
+
+    def observe(self, line):
+        if re.search(r"->XR_SESSION_STATE_(STOPPING|EXITING|LOSS_PENDING)", line):
+            raise RuntimeError("OpenXR session ended before the check completed.")
+        if "->XR_SESSION_STATE_FOCUSED" in line:
+            self.focused = True
+        if "panel:" in line:
+            if line.rstrip().endswith("[I] Panel ON"):
+                self.woke = self.off and self.idle_ack
+                if not self.woke:
+                    self.off = False
+                self.on = True
+                self.mipi_disabled = self.sony_off = False
+            elif self.on:
+                self.sony_off |= "[sony_panel_power_off]" in line
+                self.mipi_disabled |= "mipitx enabled: 0" in line
+                if line.rstrip().endswith("[I] Panel OFF") or (self.sony_off and self.mipi_disabled):
+                    self.off = True
+                    self.woke = False
+        if "Dream Air idle: panel OFF acknowledged" in line:
+            self.idle_ack = True
+        if self.off and "Dream Air motion: panel ON acknowledged" in line:
+            self.motion_ack = True
+
+    def asleep(self):
+        return self.on and self.idle_ack and self.off
+
+    def awake_again(self):
+        return self.focused and self.asleep() and self.motion_ack and self.woke
+
+
+def watch(child, lines, connectors, idle_only):
+    state = Observation()
+    next_probe = 0
+
+    def wait_for(condition, deadline, failure):
+        nonlocal next_probe
+        while True:
+            for line in lines:
+                state.observe(line)
+            if child.poll() is not None:
+                raise RuntimeError(f"OpenXR client exited before verification (status {child.returncode}).")
+            if condition():
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                raise RuntimeError(failure)
+            if not connectors and now >= next_probe:
+                connectors.update(pimax_connectors())
+                next_probe = now + 1
+            time.sleep(min(0.1, deadline - now))
+
+    startup_limit = 45 - SHUTDOWN_SECONDS if idle_only else STARTUP_SECONDS
+    startup_deadline = time.monotonic() + startup_limit
+    wait_for(lambda: state.on, startup_deadline, "No initial panel ON report from the bridge.")
+    print("Panel ON. Keep the headset still until the bridge confirms sleep.", flush=True)
+    wait_for(state.asleep, startup_deadline, "Missing native idle acknowledgement or bridge OFF confirmation.")
+    if idle_only:
+        print("Bridge confirmed panel OFF.", flush=True)
+        wait_for(lambda: state.focused, startup_deadline, "No focused OpenXR session during the idle check.")
+        return
+
+    print(f"Bridge confirmed panel OFF. Pick up the headset and turn it within {PICKUP_SECONDS} seconds.",
+          flush=True)
+    wait_for(lambda: state.motion_ack, time.monotonic() + PICKUP_SECONDS,
+             f"No IMU wake acknowledgement within {PICKUP_SECONDS} seconds of the pickup cue.")
+    print("Motion acknowledged. Checking that the bridge turns the panel on in the same session.", flush=True)
+    wait_for(state.awake_again, time.monotonic() + WAKE_SECONDS,
+             "Motion acknowledged but missing bridge ON or OpenXR focus in the same session.")
+
+
+def run(idle_only):
+    check_available()
+    env = dict(os.environ, PIMAX_SCREEN_OFF_TIMEOUT="3", PIMAX_LOG="debug",
+               PIMAX_DOUBLE_TAP_PASSTHROUGH="0")
+    env.pop("PIMAX_SESSION_SECONDS", None)
+    scope_seconds = 45 if idle_only else STARTUP_SECONDS + PICKUP_SECONDS + WAKE_SECONDS + SHUTDOWN_SECONDS
+    cmd = [command("pimax-session"), "--seconds", str(scope_seconds), "--"]
+    if env.get("XDG_SESSION_TYPE") == "x11":
+        cmd.append(command("pimax-x11-run"))
+    cmd.extend([command("pimax-openxr"), STDBUF, "-oL", "-eL", HELLO_XR, "-g", "Vulkan2"])
+
+    connectors = set()
+    with tempfile.NamedTemporaryFile(prefix="pimax-panel-sleep-", suffix=".log", delete=False) as log:
+        print(f"Leave the headset still. Runtime log {log.name}", flush=True)
+        scope_deadline = time.monotonic() + scope_seconds
+        child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=log, stderr=log, env=env)
+        try:
+            with open(log.name, errors="replace") as lines:
+                watch(child, lines, connectors, idle_only)
+        finally:
+            # Enter releases hello_xr. The manager's independent limit also covers a hung client.
+            child.communicate(b"\n", timeout=max(2, scope_deadline + 2 - time.monotonic()))
+            if not connectors:
+                connectors.update(pimax_connectors())
+            end = time.monotonic() + 4
+            while any((DRM / name / "enabled").read_text().strip() == "enabled" for name in connectors):
+                if time.monotonic() >= end:
+                    raise RuntimeError("Headset scanout is still enabled after the client exited.")
+                time.sleep(0.1)
+    if not connectors:
+        raise RuntimeError("Could not identify the Dream Air DRM connector during the test.")
+    if child.returncode:
+        raise RuntimeError(f"The client or its session scope exited with status {child.returncode}.")
+    if idle_only:
+        print("Verified idle standby. Client exited and headset scanout stopped.")
+    else:
+        print("Verified idle standby and motion wake in one session. Client exited and headset scanout stopped.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--idle-only", action="store_true", help="stop after confirming idle standby")
+    args = parser.parse_args()
+    try:
+        run(args.idle_only)
+    except (OSError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"check-panel-sleep: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

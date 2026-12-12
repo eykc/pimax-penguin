@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Report USB and display enumeration using the kernel's read-only sysfs attributes."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from pimax_drm import PIMAX_DISPLAY, attribute, drm_inventory
+
+
+USB_ROLES = {
+    "34a4:0044": "Dream Air main board",
+    "34a4:0043": "Dream Air display bridge",
+    "34a4:0014": "Pimax tracking cameras",
+    "2104:0561": "Tobii EyeChip XR5",
+    "34a4:0042": "Dream Air SE main board",
+}
+
+
+def usb_inventory(directory):
+    devices = []
+    for device in sorted(directory.iterdir()):
+        if ":" in device.name or device.name.startswith("usb"):
+            continue  # Interfaces and root hubs have their own sysfs entries.
+        vendor, product = (attribute(device / attr) for attr in ("idVendor", "idProduct"))
+        if not (vendor and product):
+            continue
+        usb_id = f"{vendor}:{product}"
+        row = {
+            "port": device.name,
+            "id": usb_id,
+            "product": attribute(device / "product"),
+            "speed_mbps": attribute(device / "speed"),
+            "role": USB_ROLES.get(usb_id),
+        }
+        if usb_id == "34a4:0014":
+            row["video_nodes"] = sorted(
+                node.name for node in device.glob("*:*/video4linux/video*")
+            )
+        devices.append(row)
+    return devices
+
+
+def report(sysfs):
+    return {
+        "host": os.uname().nodename,
+        "kernel": os.uname().release,
+        "usb": usb_inventory(sysfs / "bus/usb/devices"),
+        "displays": drm_inventory(sysfs / "class/drm"),
+    }
+
+
+def print_report(data):
+    print(f"{data['host']}  Linux {data['kernel']}")
+    print("\nUSB port  VID:PID    Mb/s    Product")
+    for device in data["usb"]:
+        label = device["product"] or "(unnamed)"
+        if device["role"]:
+            label += f" [{device['role']}]"
+        if device.get("video_nodes"):
+            label += "  " + ", ".join(device["video_nodes"])
+        print(f"{device['port']:8}  {device['id']}  {device['speed_mbps']:>5}  {label}")
+
+    print("\nDRM connector         Driver      Status        EDID / advertised modes")
+    for display in data["displays"]:
+        edid = display["edid_id"] or ""
+        if edid == PIMAX_DISPLAY:
+            edid += " (Pimax family)"
+        print(f"{display['connector']:20}  {display['driver'] or '?':10}  "
+              f"{display['status']:12}  {edid} {' '.join(display['modes'])}".rstrip())
+
+    ids = {device["id"] for device in data["usb"]}
+    print()
+    for label, seen in (
+        ("Dream Air USB main board", "34a4:0044" in ids),
+        ("Pimax SLAM camera USB", "34a4:0014" in ids),
+        ("Pimax-family display EDID", any(d["edid_id"] == PIMAX_DISPLAY for d in data["displays"])),
+    ):
+        print(f"{label}: {'seen' if seen else 'not seen'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="write a machine-readable inventory")
+    args = parser.parse_args()
+    try:
+        data = report(Path("/sys"))
+    except OSError as error:
+        parser.exit(1, f"pimax-probe: {error}\n")
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print_report(data)
+
+
+if __name__ == "__main__":
+    main()

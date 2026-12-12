@@ -1,0 +1,590 @@
+--- a/src/applycmd.rs
++++ b/src/applycmd.rs
+@@ -2,7 +2,7 @@
+ //! applies to the head pose.
+ 
+ use crate::geom::Pose;
+-use crate::quat::{mat_of, qyaw, quat_of};
++use crate::quat::{mat_of, quat_of, qyaw};
+ use std::path::PathBuf;
+ 
+ /// Apply arguments.
+@@ -21,35 +21,43 @@
+         .unwrap_or_else(|| PathBuf::from("/tmp"))
+ }
+ 
+-fn ring_pid() -> Option<u32> {
+-    let p = runtime_dir().join("pimax-anchor.head");
+-    let b = std::fs::read(p).ok()?;
+-    if b.len() < 16 {
+-        return None;
++fn active_pid(expected: Option<u32>) -> Result<u32, String> {
++    let ring = std::env::var_os("PIMAX_ANCHOR_HEAD_FILE")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    let pid = crate::session::writer(&ring, crate::session::HEAD)?;
++    if expected.is_some_and(|expected| expected != pid) {
++        return Err("requested pid does not own the current head ring".into());
+     }
+-    Some(u32::from_le_bytes(b[12..16].try_into().ok()?))
++    Ok(pid)
+ }
+ 
+ fn parse_result(text: &str) -> Result<(f64, [f64; 3]), String> {
+-    let mut yaw = 0.0;
+-    let mut t = [0.0; 3];
++    let mut values = [None; 4];
+     for line in text.lines() {
+         let Some((k, v)) = line.split_once('=') else {
+             continue;
+         };
+-        let val: f64 = v
++        let i = match k.trim() {
++            "yaw" => 0,
++            "tx" | "px" => 1,
++            "ty" | "py" => 2,
++            "tz" | "pz" => 3,
++            _ => continue,
++        };
++        let value = v
+             .trim()
+-            .parse()
+-            .map_err(|e| format!("bad value for `{}`: {e}", k.trim()))?;
+-        match k.trim() {
+-            "yaw" => yaw = val,
+-            "tx" | "px" => t[0] = val,
+-            "ty" | "py" => t[1] = val,
+-            "tz" | "pz" => t[2] = val,
+-            _ => {}
++            .parse::<f64>()
++            .map_err(|e| format!("bad {k}: {e}"))?;
++        if !value.is_finite() {
++            return Err(format!("non-finite {k}"));
+         }
++        values[i] = Some(value);
+     }
+-    Ok((yaw, t))
++    match values {
++        [Some(yaw), Some(x), Some(y), Some(z)] => Ok((yaw, [x, y, z])),
++        _ => Err("offset needs finite yaw, tx, ty and tz".into()),
++    }
+ }
+ 
+ /// The text of an offset file for Monado pid `pid`.
+@@ -63,8 +71,10 @@
+ 
+ /// Write the offset atomically to `$XDG_RUNTIME_DIR/pimax-anchor.offset`.
+ pub fn write_offset(pose: &Pose, pid: u32) -> Result<PathBuf, String> {
+-    let path = runtime_dir().join("pimax-anchor.offset");
+-    let tmp = runtime_dir().join("pimax-anchor.offset.tmp");
++    let path = std::env::var_os("PIMAX_ANCHOR_FILE")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| runtime_dir().join("pimax-anchor.offset"));
++    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+     std::fs::write(&tmp, offset_text(pose, pid)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+     Ok(path)
+@@ -72,21 +82,19 @@
+ 
+ /// Run apply.
+ pub fn run(a: &Args) -> Result<(), String> {
+-    let text = std::fs::read_to_string(&a.result)
+-        .map_err(|e| format!("{}: {e}", a.result.display()))?;
++    let text =
++        std::fs::read_to_string(&a.result).map_err(|e| format!("{}: {e}", a.result.display()))?;
+     let (yaw, t) = parse_result(&text)?;
+     let pose = Pose {
+         r: mat_of(qyaw(yaw)),
+         t,
+     };
+-    let pid = a.pid.or_else(ring_pid).unwrap_or(0);
+     if a.dry_run {
++        let pid = a.pid.or_else(|| active_pid(None).ok()).unwrap_or(0);
+         print!("{}", offset_text(&pose, pid));
+         return Ok(());
+     }
+-    if pid == 0 {
+-        return Err("no Monado pid: pass --pid or start Monado with PIMAX_ANCHOR=1".into());
+-    }
++    let pid = active_pid(a.pid)?;
+     let path = write_offset(&pose, pid)?;
+     println!("wrote {}", path.display());
+     Ok(())
+--- a/src/frames.rs
++++ b/src/frames.rs
+@@ -199,7 +199,7 @@
+ /// Header: magic `PCF3`, version 1, seq, pid, n_cams, width, height, slots. Each slot:
+ /// `ts_ns i64`, `seq u32`, pad, then the images of every camera.
+ pub fn load_shm(path: &Path, cams: usize) -> Result<Vec<Frame>, String> {
+-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    let b = crate::session::snapshot(path)?;
+     if b.len() < 32 {
+         return Err(format!("{}: short header", path.display()));
+     }
+@@ -222,15 +222,8 @@
+     if b.len() < 32 + slots * slot_len {
+         return Err(format!("{}: truncated ring", path.display()));
+     }
+-    // The writer makes the global sequence odd while it copies a slot and even when done.
+-    // Skip the slot it is writing: its images may still be half old, half new.
+-    let writing_seq = u32at(8);
+-    let busy = (writing_seq & 1 == 1).then_some(writing_seq as usize % slots);
+     let mut out = Vec::new();
+     for s in 0..slots {
+-        if busy == Some(s) {
+-            continue;
+-        }
+         let base = 32 + s * slot_len;
+         let ts = i64::from_le_bytes(b[base..base + 8].try_into().unwrap());
+         let seq = u32::from_le_bytes(b[base + 8..base + 12].try_into().unwrap());
+--- a/src/headring.rs
++++ b/src/headring.rs
+@@ -52,7 +52,7 @@
+ 
+ /// Load the ring; the samples are sorted by time.
+ pub fn load(path: &Path) -> Result<Vec<Sample>, String> {
+-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    let b = crate::session::snapshot(path)?;
+     if b.len() < HDR {
+         return Err(format!("{}: short header", path.display()));
+     }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,6 +19,7 @@
+ pub mod frames;
+ pub mod geom;
+ pub mod headring;
++pub mod session;
+ pub mod kb4;
+ pub mod livebuildcmd;
+ pub mod livecmd;
+--- a/src/livebuildcmd.rs
++++ b/src/livebuildcmd.rs
+@@ -50,16 +50,19 @@
+         .ring
+         .clone()
+         .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    let session = crate::session::Session::open(&frames_path, &ring_path)?;
+     let ids: Vec<usize> = rig.cams.iter().map(|c| c.id).collect();
+     let mut map = RoomMap::new("p3c", &ids);
+     map.sessions = 1;
+     let op = OrbParams::default();
+     let sp = StereoParams::default();
++    let min_landmarks = crate::map::RelocParams::default().min_inliers;
+     let mut origin: Option<Pose> = None;
+     let mut last_ts = i64::MIN;
+     let mut added = 0usize;
+     let start = Instant::now();
+     while start.elapsed().as_secs_f64() < a.seconds {
++        session.check(None)?;
+         let frames = frames::load_shm(&frames_path, rig.cams.len()).unwrap_or_default();
+         let ring = headring::load(&ring_path).unwrap_or_default();
+         for frame in &frames {
+@@ -74,20 +77,17 @@
+                 continue;
+             }
+             last_ts = ft;
+-            let room_from_body = match origin {
+-                Some(o) => o.compose(&sample.pose),
+-                None => {
+-                    // Gravity-aligned room frame: only remove yaw, keep roll/pitch.
+-                    let q = crate::quat::quat_of(&sample.pose.r);
+-                    let yaw = crate::quat::yaw_of(q);
+-                    let ry = crate::quat::mat_of(crate::quat::qyaw(-yaw));
+-                    origin = Some(Pose {
+-                        r: ry,
+-                        t: crate::geom::scale(crate::geom::mat_vec(&ry, sample.pose.t), -1.0),
+-                    });
+-                    Pose::IDENTITY
++            let room_from_slam = origin.unwrap_or_else(|| {
++                // Gravity-aligned room frame: only remove yaw, keep roll/pitch.
++                let q = crate::quat::quat_of(&sample.pose.r);
++                let yaw = crate::quat::yaw_of(q);
++                let ry = crate::quat::mat_of(crate::quat::qyaw(-yaw));
++                Pose {
++                    r: ry,
++                    t: crate::geom::scale(crate::geom::mat_vec(&ry, sample.pose.t), -1.0),
+                 }
+-            };
++            });
++            let room_from_body = room_from_slam.compose(&sample.pose);
+             if !map.wants_keyframe(&room_from_body, a.min_dist, a.min_angle) {
+                 continue;
+             }
+@@ -106,7 +106,14 @@
+                 .map(|(c, im)| stereo::features(im, c, &op))
+                 .collect();
+             let pts = stereo::triangulate(&feats[0], &feats[1], &rig.cams[0], &rig.cams[1], &sp);
++            if pts.len() < min_landmarks {
++                continue;
++            }
+             map.add_keyframe(ft, room_from_body, &pts);
++            if origin.is_none() {
++                origin = Some(room_from_slam);
++                eprintln!("First room keyframe captured; slowly lift the headset and look around.");
++            }
+             added += 1;
+         }
+         std::thread::sleep(Duration::from_millis(150));
+@@ -124,6 +131,7 @@
+             a.min_points,
+         ));
+     }
++    session.check(None)?;
+     map.save(&a.out).map_err(|e| e.to_string())?;
+     println!(
+         "live build: {added} keyframes, {} points -> {}",
+--- a/src/livecmd.rs
++++ b/src/livecmd.rs
+@@ -15,8 +15,8 @@
+ use crate::map::{self, RelocParams, RoomMap};
+ use crate::orb::{Image, OrbParams};
+-use crate::quat::{mat_of, qyaw, quat_of};
++use crate::quat::{mat_of, quat_of, qyaw};
+ use crate::setup::{self, RoomSetup};
+ use crate::stereo::{self, Rig};
+-use std::collections::HashSet;
++use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ use std::time::{Duration, Instant};
+@@ -43,6 +43,8 @@
+ 
+ /// One live relocalization: `room_from_slam` plus what the fix was made from.
+ pub struct LiveFix {
++    /// Active writer of both input rings.
++    pub session: crate::session::Session,
+     /// Pure map alignment (no room setup, no floor shift).
+     pub room_from_slam: Pose,
+     /// Frames that matched the map.
+@@ -67,14 +69,6 @@
+         .unwrap_or_else(|| PathBuf::from("/tmp"))
+ }
+ 
+-fn ring_pid(path: &Path) -> Option<u32> {
+-    let b = std::fs::read(path).ok()?;
+-    if b.len() < 16 {
+-        return None;
+-    }
+-    Some(u32::from_le_bytes(b[12..16].try_into().ok()?))
+-}
+-
+ fn mean_yaw(v: &[f64]) -> f64 {
+     let s: f64 = v.iter().map(|y| y.sin()).sum();
+     let c: f64 = v.iter().map(|y| y.cos()).sum();
+@@ -91,8 +85,8 @@
+     d.min(std::f64::consts::TAU - d)
+ }
+ 
+-/// The consistent fix: mean yaw and median translation of the frames that agree within 10 deg
+-/// and 0.5 m, or `None` when fewer than `min_keep` agree.
++/// The consistent fix: mean yaw and median translation of the frames that agree within 5 deg
++/// and 0.10 m, or `None` when fewer than `min_keep` agree.
+ fn consistent_fix(
+     yaws: &[f64],
+     ts: &[[f64; 3]],
+@@ -106,7 +100,7 @@
+     let mut best: Option<(usize, Vec<usize>)> = None;
+     for &yc in yaws {
+         let near: Vec<usize> = (0..yaws.len())
+-            .filter(|&i| yaw_diff(yaws[i], yc).to_degrees() < 10.0)
++            .filter(|&i| yaw_diff(yaws[i], yc).to_degrees() < 5.0)
+             .collect();
+         if near.len() < min_keep {
+             continue;
+@@ -117,7 +111,7 @@
+         let center = [tx, ty, tz];
+         let keep: Vec<usize> = near
+             .into_iter()
+-            .filter(|&i| geom::norm(geom::sub(ts[i], center)) < 0.5)
++            .filter(|&i| geom::norm(geom::sub(ts[i], center)) < 0.10)
+             .collect();
+         if keep.len() >= min_keep && best.as_ref().is_none_or(|b| keep.len() > b.0) {
+             best = Some((keep.len(), keep));
+@@ -141,19 +135,20 @@
+     seconds: f64,
+     min_frames: usize,
+ ) -> Result<LiveFix, String> {
++    let session = crate::session::Session::open(frames_path, ring_path)?;
+     let op = OrbParams::default();
+     let rp = RelocParams::default();
+-    let mut seen = HashSet::new();
++    let mut processed = HashMap::new();
+     let mut yaws = Vec::new();
+     let mut ts: Vec<[f64; 3]> = Vec::new();
+     let mut times: Vec<i64> = Vec::new();
+     let mut inliers = Vec::new();
+-    let mut total = 0usize;
+     let mut used = 0usize;
+     let t0 = Instant::now();
+     let mut last_err = String::new();
+     let mut ring: Vec<headring::Sample> = Vec::new();
+     loop {
++        session.check(None)?;
+         match headring::load(ring_path) {
+             Ok(r) if !r.is_empty() => ring = r,
+             Ok(_) => last_err = format!("{}: no head samples", ring_path.display()),
+@@ -162,10 +157,10 @@
+         match frames::load_shm(frames_path, rig.cams.len()) {
+             Ok(frames) => {
+                 for frame in &frames {
+-                    if !seen.insert(frame.index) {
++                    let done = processed.entry(frame.index).or_insert(false);
++                    if *done {
+                         continue;
+                     }
+-                    total += 1;
+                     let Some(ft) = frame.ts_ns else { continue };
+                     let Some(sample) = headring::nearest(&ring, ft, 20_000_000) else {
+                         continue;
+@@ -173,6 +168,8 @@
+                     if !sample.valid {
+                         continue;
+                     }
++                    // A later poll may finally have a valid pose at this exposure time.
++                    *done = true;
+                     let imgs: Vec<Image> = frame
+                         .images
+                         .iter()
+@@ -210,87 +207,39 @@
+             }
+             Err(e) => last_err = e,
+         }
+-        if let Some((_, _, keep)) = consistent_fix(&yaws, &ts, min_frames) {
+-            let span = keep
+-                .iter()
+-                .map(|&i| times[i])
+-                .max()
+-                .unwrap_or(0)
+-                .saturating_sub(keep.iter().map(|&i| times[i]).min().unwrap_or(0));
+-            if span >= 500_000_000 {
+-                return finish(
+-                    yaws, ts, inliers, ring_path, ring, total, used, t0, min_frames,
+-                );
++        let total = processed.len();
++        if let Some((yaw, t, keep)) = consistent_fix(&yaws, &ts, min_frames) {
++            let first = keep.iter().map(|&i| times[i]).min().unwrap();
++            let last = keep.iter().map(|&i| times[i]).max().unwrap();
++            if last.saturating_sub(first) >= 500_000_000 {
++                session.check(None)?;
++                let mean_inliers =
++                    keep.iter().map(|&i| inliers[i]).sum::<f64>() / keep.len() as f64;
++                return Ok(LiveFix {
++                    session,
++                    room_from_slam: Pose {
++                        r: mat_of(qyaw(yaw)),
++                        t,
++                    },
++                    used,
++                    total,
++                    consistent: keep.len(),
++                    mean_inliers,
++                    seconds: t0.elapsed().as_secs_f64(),
++                    ring_path: ring_path.into(),
++                    ring,
++                });
+             }
+         }
+         if t0.elapsed().as_secs_f64() >= seconds {
+-            break;
++            return Err(format!("no consistent room fix spanning 0.5 s ({used}/{total} matched, need {min_frames} agreeing frames). {last_err}"));
+         }
+         std::thread::sleep(Duration::from_millis(50));
+     }
+-    if total == 0 {
+-        return Err(format!(
+-            "no frames captured in {:.1} s ({last_err})",
+-            seconds
+-        ));
+-    }
+-    finish(
+-        yaws, ts, inliers, ring_path, ring, total, used, t0, min_frames,
+-    )
+-}
+-
+-#[allow(clippy::too_many_arguments)]
+-fn finish(
+-    yaws: Vec<f64>,
+-    ts: Vec<[f64; 3]>,
+-    inliers: Vec<f64>,
+-    ring_path: &Path,
+-    ring: Vec<headring::Sample>,
+-    total: usize,
+-    used: usize,
+-    t0: Instant,
+-    min_frames: usize,
+-) -> Result<LiveFix, String> {
+-    if used == 0 {
+-        return Err(format!(
+-            "relocalization failed on every frame ({total} frames in {:.1} s)",
+-            t0.elapsed().as_secs_f64()
+-        ));
+-    }
+-    let Some((yaw, t, keep)) = consistent_fix(&yaws, &ts, min_frames) else {
+-        return Err(format!(
+-            "only {} of {} relocalized frames agree (need {}; {total} frames seen)",
+-            consistent_count(&yaws, &ts, min_frames),
+-            used,
+-            min_frames
+-        ));
+-    };
+-    let mean_inliers =
+-        keep.iter().map(|&i| inliers[i]).sum::<f64>() / keep.len().max(1) as f64;
+-    Ok(LiveFix {
+-        room_from_slam: Pose {
+-            r: mat_of(qyaw(yaw)),
+-            t,
+-        },
+-        used,
+-        total,
+-        consistent: keep.len(),
+-        mean_inliers,
+-        seconds: t0.elapsed().as_secs_f64(),
+-        ring_path: ring_path.to_path_buf(),
+-        ring,
+-    })
+-}
+-
+-/// Count the largest consistent subset (for the error message).
+-fn consistent_count(yaws: &[f64], ts: &[[f64; 3]], min_keep: usize) -> usize {
+-    consistent_fix(yaws, ts, min_keep)
+-        .map(|(_, _, k)| k.len())
+-        .unwrap_or(0)
+-}
+-
+-/// Run live relocalization.
++}
++
+ pub fn run(a: &Args) -> Result<(), String> {
++    let setup = RoomSetup::load(&a.map)?;
+     let rig = calib::load(&a.calib)?;
+     let map = RoomMap::load(&a.map)?;
+     let frames_path = a
+@@ -309,27 +258,18 @@
+         a.seconds,
+         a.min_frames.max(3),
+     )?;
+-    let setup = match RoomSetup::load(&a.map) {
+-        Ok(s) => s,
+-        Err(e) => {
+-            eprintln!("room map: ignoring {e}");
+-            None
+-        }
+-    };
+     let final_pose = setup::final_offset(
+         &fix.room_from_slam,
+         setup.as_ref().map(|s| s.floor_y),
+         setup.as_ref(),
+     );
+     let yaw = crate::map::yaw_of_mat(&final_pose.r);
+-    let pid = a.pid.or_else(|| ring_pid(&ring_path)).unwrap_or(0);
++    fix.session.check(a.pid)?;
++    let pid = fix.session.pid;
+     if let Some(s) = &setup {
+         eprintln!("room map: {}", s.describe());
+     }
+     if a.apply {
+-        if pid == 0 {
+-            return Err("no Monado pid: pass --pid or start Monado with PIMAX_ANCHOR=1".into());
+-        }
+         let p = applycmd::write_offset(&final_pose, pid)?;
+         if let Some(s) = &setup {
+             if s.play_area.iter().all(|v| *v >= 0.3) {
+--- a/src/setup.rs
++++ b/src/setup.rs
+@@ -86,8 +86,9 @@
+     pub fn load(dir: &Path) -> Result<Option<RoomSetup>, String> {
+         let p = Self::path(dir);
+         match std::fs::read_to_string(&p) {
+-            Ok(s) => Ok(Some(RoomSetup::parse(&s)?)),
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
++            Ok(s) => RoomSetup::parse(&s).map(Some).map_err(|e| format!("{}: {e}", p.display())),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound
++                && matches!(p.symlink_metadata(), Err(m) if m.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+             Err(e) => Err(format!("{}: {e}", p.display())),
+         }
+     }
+@@ -135,29 +136,29 @@
+         let mut have_centre = false;
+         let mut have_yaw = false;
+         let mut have_floor = false;
+-        let nums = |v: &str| -> Vec<f64> {
+-            v.split(['[', ']', ','])
+-                .filter_map(|x| x.trim().parse::<f64>().ok())
+-                .collect()
++        let pair = |key: &str, value: &str| -> Result<[f64; 2], String> {
++            let parse = || {
++                let (a, b) = value.strip_prefix('[')?.strip_suffix(']')?.split_once(',')?;
++                Some([a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?])
++            };
++            parse().filter(|v| v.iter().all(|n| n.is_finite()))
++                .ok_or_else(|| format!("{FILE}: {key} needs two finite numbers"))
+         };
++        let mut keys = std::collections::BTreeSet::new();
+         for line in s.lines() {
+             let line = line.trim();
+             if line.is_empty() || line.starts_with('#') {
+                 continue;
+             }
+-            let Some((k, v)) = line.split_once('=') else {
+-                continue;
+-            };
++            let (k, v) = line.split_once('=').ok_or_else(|| format!("{FILE}: expected key = value"))?;
+             let (k, v) = (k.trim(), v.trim());
++            if !keys.insert(k) { return Err(format!("{FILE}: duplicate {k}")); }
+             match k {
+                 "label" => r.label = v.trim_matches('"').to_string(),
+                 "mode" => r.mode = v.trim_matches('"').to_string(),
+                 "centre" => {
+-                    let n = nums(v);
+-                    if n.len() == 2 {
+-                        r.centre = [n[0], n[1]];
+-                        have_centre = true;
+-                    }
++                    r.centre = pair(k, v)?;
++                    have_centre = true;
+                 }
+                 "yaw_deg" => {
+                     r.yaw = v
+@@ -171,10 +172,7 @@
+                     have_floor = true;
+                 }
+                 "play_area" => {
+-                    let n = nums(v);
+-                    if n.len() == 2 {
+-                        r.play_area = [n[0], n[1]];
+-                    }
++                    r.play_area = pair(k, v)?;
+                 }
+                 "head_m" => r.head_m = v.parse().unwrap_or(f64::NAN),
+                 "when" => r.when = v.parse().unwrap_or(0),
+--- a/src/setupcmd.rs
++++ b/src/setupcmd.rs
+@@ -78,6 +78,7 @@
+         a.stand_seconds
+     );
+     std::thread::sleep(Duration::from_secs_f64(a.stand_seconds.max(0.0)));
++    fix.session.check(a.pid)?;
+     let ring = headring::load(&ring_path)?;
+     let sample = ring
+         .iter()
+@@ -118,18 +119,12 @@
+     st.floor_y = floor_y;
+     st.play_area = play_area;
+     st.head_m = head_y - floor_y;
++    fix.session.check(a.pid)?;
+     st.save(&a.map)?;
+     println!("wrote {}", RoomSetup::path(&a.map).display());
+     println!("setup: {}", st.describe());
+     if a.apply {
+-        let pid = a.pid.or_else(|| {
+-            let b = std::fs::read(&ring_path).ok()?;
+-            if b.len() < 16 {
+-                return None;
+-            }
+-            Some(u32::from_le_bytes(b[12..16].try_into().ok()?))
+-        });
+-        let pid = pid.ok_or("no Monado pid: pass --pid or start Monado with PIMAX_ANCHOR=1")?;
++        let pid = fix.session.pid;
+         let pose = setup::final_offset(&fix.room_from_slam, Some(floor_y), Some(&st));
+         let p = crate::applycmd::write_offset(&pose, pid)?;
+         boundscmd::run(&boundscmd::Args {

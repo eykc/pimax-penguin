@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Run a Dream Air X11 client before booting a kernel with the headset quirks."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+from pimax_drm import PIMAX_DISPLAY, edid_id
+from pimax_hid import open_interfaces
+
+
+XRANDR = "xrandr"
+
+
+def headset_output(properties):
+    matches = []
+    for section in re.split(r"\n(?=\S)", properties):
+        header, _, body = section.partition("\n")
+        fields = header.split()
+        if len(fields) < 2 or fields[1] not in {"connected", "disconnected"}:
+            continue
+        edid = re.search(r"^\s*EDID:[ \t]*\n((?:[ \t]+[\da-fA-F]{32}\n){8})", body, re.M)
+        if not edid or edid_id(bytes.fromhex(edid[1])) != PIMAX_DISPLAY:
+            continue
+        if not re.search(r"^[ \t]+7104x3840[ \t]", body, re.M):
+            # RandR hides both the modes and all possible CRTCs of a leased output.
+            if fields[1] == "disconnected" and re.search(r"^[ \t]+CRTCs:[ \t]*$", body, re.M):
+                raise BlockingIOError(f"{fields[0]} has no available CRTCs. A previous VR app or helper may still hold its display lease.")
+            continue
+        if "primary" in fields:
+            raise ValueError("the Dream Air is the X11 primary output")
+        prop = re.search(r"^[ \t]+non-desktop:[ \t]+([01])[ \t]*$", body, re.M)
+        if not prop:
+            raise ValueError(f"{fields[0]} has no writable non-desktop property")
+        # Xorg may label a non-desktop output disconnected while exposing its EDID.
+        if fields[1] == "connected" or prop[1] == "1":
+            matches.append((fields[0], int(prop[1])))
+    if len(matches) > 1:
+        raise ValueError("multiple Dream Air display outputs are connected")
+    return matches[0] if matches else None
+
+
+def prepare_display():
+    # Wake the receiver before the app creates its compositor. During hotplug
+    # Xorg may publish a temporary 640x480 mode on this same connector.
+    wake = Path(__file__).resolve().with_name("pimax-wake")
+    if subprocess.run([wake, "--seconds", "4"], stdout=subprocess.DEVNULL, timeout=9).returncode:
+        raise OSError("receiver wake did not produce the Dream Air EDID")
+    deadline = time.monotonic() + 3
+    while True:
+        props = subprocess.check_output([XRANDR, "--verbose"], text=True, timeout=3)
+        try:
+            output = headset_output(props)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+            continue
+        if output:
+            name, non_desktop = output
+            if not non_desktop:
+                subprocess.run([XRANDR, "--output", name, "--set", "non-desktop", "1"],
+                               check=True, timeout=3)
+            print(f"pimax-x11-run: {name} PVR:1019 non-desktop=1", file=sys.stderr)
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("X11 did not publish the native Dream Air display mode")
+        time.sleep(0.2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND [ARG ...]")
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("an OpenXR launcher and client command are required")
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):
+        parser.exit(1, "pimax-x11-run requires a native X11 session\n")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    child = None
+    try:
+        # Keep usbhid polling across the receiver-to-runtime handoff.
+        with open_interfaces(dict.fromkeys(range(4), os.O_RDONLY), timeout=8):
+            prepare_display()
+            child = subprocess.Popen(command)
+            returncode = child.wait()
+        return returncode if returncode >= 0 else 128 - returncode
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"pimax-x11-run: {exc}\n")
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,74 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/anchor.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/anchor.rs
+@@ -109,4 +109,9 @@
+             .open(path)
+             .ok()?;
++        // A passthrough helper or another XR client can open this same path.
++        if let Err(error) = file.try_lock() {
++            warn!("cannot acquire head ring {}: {error}", path.display());
++            return None;
++        }
+         file.set_len((HDR + SLOTS * SLOT) as u64).ok()?;
+         // Clear the previous session's samples: a new SLAM world makes them wrong, and a
+@@ -128,9 +133,8 @@
+ 
+     fn push(&mut self, ts_ns: i64, pose: &xrt_pose, valid: bool) {
+-        self.seq = self.seq.wrapping_add(2); // leave the writer bit set
+-        let seq_odd = self.seq | 1;
++        self.seq = self.seq.wrapping_add(1) | 1;
+         let _ = self.file.seek(SeekFrom::Start(8));
+-        let _ = self.file.write_all(&seq_odd.to_le_bytes());
+-        let slot = (self.seq as usize) % SLOTS;
++        let _ = self.file.write_all(&self.seq.to_le_bytes());
++        let slot = (self.seq as usize / 2) % SLOTS;
+         let mut b = [0u8; SLOT];
+         b[0..8].copy_from_slice(&(ts_ns.max(0) as u64).to_le_bytes());
+@@ -174,7 +178,7 @@
+         let offset_path = env_path("PIMAX_ANCHOR_FILE", "pimax-anchor.offset");
+         let ring_path = env_path("PIMAX_ANCHOR_HEAD_FILE", "pimax-anchor.head");
++        let ring = HeadRing::open(&ring_path)?;
+         let _ = std::fs::remove_file(&offset_path); // a fresh SLAM world makes an old offset wrong
+         let _ = std::fs::remove_file(crate::util::runtime_dir().join("pimax-p3c/calibration.json"));
+-        let ring = HeadRing::open(&ring_path)?;
+         Some(Anchor {
+             offset_path,
+@@ -257,2 +261,18 @@
+     Some(p)
+ }
++
++#[cfg(test)]
++#[test]
++fn head_ring_is_exclusive_until_its_writer_exits() {
++    use std::os::unix::fs::FileExt;
++    let path = std::env::temp_dir().join(format!("pimax-test-head-{}", std::process::id()));
++    let ring = HeadRing::open(&path).unwrap();
++    ring.file.write_all_at(&42u32.to_le_bytes(), 8).unwrap();
++    assert!(HeadRing::open(&path).is_none());
++    let mut seq = [0; 4];
++    ring.file.read_exact_at(&mut seq, 8).unwrap();
++    assert_eq!(u32::from_le_bytes(seq), 42);
++    drop(ring);
++    assert!(HeadRing::open(&path).is_some());
++    std::fs::remove_file(path).unwrap();
++}
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/tap.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/tap.rs
+@@ -97,15 +97,15 @@
+         if buf.len() != CAM_W * CAM_H * N_CAMS {
+             return true;
+         }
+-        self.seq = self.seq.wrapping_add(2);
+-        let slot = (self.seq as usize) % SLOTS;
++        self.seq = self.seq.wrapping_add(1) | 1;
++        let slot = (self.seq as usize / 2) % SLOTS;
+         let slot_len = 16 + buf.len();
+         let base = HDR + slot * slot_len;
+         let mut head = [0u8; 16];
+         head[0..8].copy_from_slice(&(ts_ns.max(0) as u64).to_le_bytes());
+         head[8..12].copy_from_slice(&self.seq.to_le_bytes());
+         let _ = self.file.seek(SeekFrom::Start(8));
+-        let _ = self.file.write_all(&(self.seq | 1).to_le_bytes());
++        let _ = self.file.write_all(&self.seq.to_le_bytes());
+         let _ = self.file.seek(SeekFrom::Start(base as u64));
+         let _ = self.file.write_all(&head);
+         let _ = self.file.write_all(&buf);

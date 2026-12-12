@@ -1,0 +1,104 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -20,6 +20,7 @@
+ pub mod geom;
+ pub mod headring;
+ pub mod session;
++pub mod contact;
+ pub mod kb4;
+ pub mod livebuildcmd;
+ pub mod livecmd;
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -143,6 +143,8 @@
+                         ring: f.get("ring").map(PathBuf::from),
+                         apply: f.contains_key("apply"),
+                         floor: f.get("floor").and_then(|v| v.parse().ok()),
++                        contact: f.get("contact").map(PathBuf::from),
++                        keep_layout: f.contains_key("keep-layout"),
+                         width: f.get("width").and_then(|v| v.parse().ok()),
+                         depth: f.get("depth").and_then(|v| v.parse().ok()),
+                         seconds: num(&f, "seconds", 20.0),
+--- a/src/setupcmd.rs
++++ b/src/setupcmd.rs
+@@ -29,6 +29,10 @@
+     pub apply: bool,
+     /// Floor height in the room frame (default: detected from the map).
+     pub floor: Option<f64>,
++    /// Time-stamped physical floor contact from the same OpenXR session.
++    pub contact: Option<PathBuf>,
++    /// Adjust an existing floor without moving the centre or rotating the room.
++    pub keep_layout: bool,
+     /// Play area width (default: from the map).
+     pub width: Option<f64>,
+     /// Play area depth (default: from the map).
+@@ -51,8 +55,6 @@
+ 
+ /// Run `setup capture`.
+ pub fn capture(a: &CaptureArgs) -> Result<(), String> {
+-    let rig = calib::load(&a.calib)?;
+-    let room = map::RoomMap::load(&a.map)?;
+     let frames_path = a
+         .frames
+         .clone()
+@@ -61,6 +63,23 @@
+         .ring
+         .clone()
+         .unwrap_or_else(|| runtime_dir().join("pimax-anchor.head"));
++    // Consume the contact before relocalizing. The pose ring holds only 128 samples.
++    let raw_floor = match &a.contact {
++        Some(path) => {
++            if a.floor.is_some() {
++                return Err("choose either a floor contact or a measured starting height".into());
++            }
++            Some(crate::contact::measure(path, &ring_path, a.pid.ok_or("floor contact needs the viewer pid")?)?)
++        }
++        None => None,
++    };
++    let previous = if a.keep_layout {
++        Some(RoomSetup::load(&a.map)?.ok_or("there is no saved floor to adjust")?)
++    } else {
++        None
++    };
++    let rig = calib::load(&a.calib)?;
++    let room = map::RoomMap::load(&a.map)?;
+     println!(
+         "Capturing and relocalizing for up to {:.0} s; look around the room...",
+         a.seconds
+@@ -86,10 +105,11 @@
+         .find(|s| s.valid)
+         .ok_or("no valid head sample in the ring")?;
+     let room_from_body = fix.room_from_slam.compose(&sample.pose);
+-    let centre = [room_from_body.t[0], room_from_body.t[2]];
+-    let yaw = map::yaw_of_mat(&room_from_body.r);
++    let centre = previous.as_ref().map_or([room_from_body.t[0], room_from_body.t[2]], |p| p.centre);
++    let yaw = previous.as_ref().map_or_else(|| map::yaw_of_mat(&room_from_body.r), |p| p.yaw);
+     let head_y = room_from_body.t[1];
+-    let floor_y = match a.floor {
++    // Relocalization applies only yaw and translation to gravity-aligned SLAM.
++    let floor_y = match raw_floor.map(|y| y + fix.room_from_slam.t[1]).or(a.floor) {
+         Some(y) => y,
+         None => setup::detect_floor(&room, head_y).ok_or(
+             "no floor found in the map points: look at the floor while mapping, or pass --floor Y",
+@@ -98,8 +118,9 @@
+     if !floor_y.is_finite() {
+         return Err("floor is not a finite number".into());
+     }
+-    let play_area = match (a.width, a.depth) {
+-        (Some(w), Some(d)) => [w, d],
++    let play_area = match (&previous, a.width, a.depth) {
++        (Some(p), _, _) => p.play_area,
++        (_, Some(w), Some(d)) => [w, d],
+         _ => setup::free_area(&room, centre, yaw, floor_y),
+     };
+     if !play_area.iter().all(|v| (0.3..=50.0).contains(v)) {
+@@ -113,7 +134,8 @@
+         .file_name()
+         .map(|n| n.to_string_lossy().into_owned())
+         .unwrap_or_else(|| "room".into());
+-    let mut st = RoomSetup::new(&label, "fast");
++    let mode = if a.contact.is_some() { "touch" } else { "fast" };
++    let mut st = RoomSetup::new(&label, mode);
+     st.centre = centre;
+     st.yaw = yaw;
+     st.floor_y = floor_y;

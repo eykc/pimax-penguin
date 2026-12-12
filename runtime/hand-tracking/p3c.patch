@@ -1,0 +1,115 @@
+--- a/src/xrt/drivers/CMakeLists.txt
++++ b/src/xrt/drivers/CMakeLists.txt
+@@ -693,7 +693,7 @@
+ 
+ if(XRT_BUILD_DRIVER_PIMAX_P3C)
+ 	rust_add_library(drv_pimax_p3c CRATE pimax_p3c)
+-	rust_link_libraries(constellation drv_multi)
++	rust_link_libraries(constellation drv_multi drv_ht)
+ 	if(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)
+ 		rust_link_libraries(drv_steamvr_lh)
+ 	endif()
+--- a/src/xrt/rust/monado-sys/wrapper.h
++++ b/src/xrt/rust/monado-sys/wrapper.h
+@@ -7,6 +7,7 @@
+ 
+ #include "target_builder_helpers.h"
+ #include "multi_wrapper/multi.h"
++#include "ht/ht_interface.h"
+ 
+ #ifdef XRT_MODULE_CONSTELLATION_TRACKING
+ #include "tracking/t_constellation.h"
+--- a/src/xrt/drivers/pimax_p3c/src/device/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/mod.rs
+@@ -3,6 +3,7 @@
+ pub mod eye;
+ mod constellation;
+ mod controller;
++mod hands;
+ pub mod hmd;
+ pub mod session;
+ mod slam;
+--- a/src/xrt/drivers/pimax_p3c/src/device/hmd/startup.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/hmd/startup.rs
+@@ -61,6 +61,7 @@
+     xp: *mut xrt_prober,
+     tracking: &Arc<Tracking>,
+     doc: Option<&SlamCalibration>,
++    hand_sinks: &[*mut monado_sys::xrt_frame_sink],
+ ) -> Option<Cameras> {
+     let Some(mut cameras) = Cameras::open(xp, tracking) else {
+         warn!("tracking cameras not found");
+@@ -68,6 +69,6 @@
+     };
+     let offset_ns = doc.map_or(0, calibration::camera_time_offset_ns);
+     cameras
+-        .start(tracking.clone(), doc, offset_ns)
++        .start(tracking.clone(), doc, offset_ns, hand_sinks)
+         .then_some(cameras)
+ }
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/mod.rs
+@@ -39,7 +39,7 @@
+         Some(Self { xfs: finder.xfs, source: None })
+     }
+ 
+-    pub fn start(&mut self, tracking: Arc<Tracking>, calibration: Option<&SlamCalibration>, offset_ns: i64) -> bool {
++    pub fn start(&mut self, tracking: Arc<Tracking>, calibration: Option<&SlamCalibration>, offset_ns: i64, hand_sinks: &[*mut xrt_frame_sink]) -> bool {
+         let visual_sinks = tracking.slam.get().map_or(&[][..], |s| s.cam_sinks()).to_vec();
+         let ir_sinks = tracking.constellation.get().map_or(&[][..], |c| c.frame_sinks()).to_vec();
+         info!(
+@@ -52,6 +52,7 @@
+             base: xrt_frame_sink { push_frame: Some(receive_frame) },
+             tracking,
+             visual_sinks,
++            hand_sinks: hand_sinks.to_vec(),
+             ir_sinks,
+             offset_ns,
+             ir_frames: 0,
+@@ -109,6 +110,7 @@
+     tracking: Arc<Tracking>,
+     visual_sinks: Vec<*mut xrt_frame_sink>,
+     ir_sinks: Vec<*mut xrt_frame_sink>,
++    hand_sinks: Vec<*mut xrt_frame_sink>,
+     offset_ns: i64,
+     ir_frames: u64,
+     /// Last visual frame sent to SLAM: device mid-exposure (us) and host time (ns). Basalt aborts on a frame that is
+@@ -176,6 +178,7 @@
+         self.visual_exposure.update(&self.tracking, header, &band.cams(0, self.visual_sinks.len()));
+         trace!("pushing frame to SLAM tracker");
+         push_cams(band, &self.visual_sinks);
++        push_cams(band, &self.hand_sinks);
+         if let Some(tap) = &mut self.tap {
+             tap.push(timestamp_ns, band);
+         }
+--- a/src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs
+@@ -145,12 +145,27 @@
+     };
+     me.set_tracking_capabilities(slam_up);
+ 
++    let hands = if slam_up && me.model == PimaxP3CHmdDisplay::DreamAir && !lighthouse_plate
++        && option_bool("PIMAX_HAND_TRACKING", true)
++    {
++        calibration.and_then(|doc| super::hands::create(doc, &tracking, &mut me.base))
++    } else {
++        None
++    };
+     if slam_up || !controllers.is_empty() || option_bool("PIMAX_PASSTHROUGH", false) {
+-        me.cameras = startup::start_cameras(xp, &tracking, calibration);
++        let hand_sinks = hands.as_ref().map_or(&[][..], |(_, sinks)| sinks.as_slice());
++        me.cameras = startup::start_cameras(xp, &tracking, calibration, hand_sinks);
+     }
+ 
+     let tracking_origin = me.base.tracking_origin;
+     let mut others = controllers;
++    if let Some((mut device, _)) = hands {
++        if me.cameras.is_some() {
++            others.push(device);
++        } else {
++            unsafe { monado_sys::xrt_device_destroy(&mut device) }
++        }
++    }
+     if option_bool("PIMAX_EYE_TRACKING", true) {
+         let eye = crate::device::eye::EyeTracker::start();
+         let _ = tracking.eye.set(eye.clone());

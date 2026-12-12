@@ -1,0 +1,96 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,7 @@
+ pub mod headring;
+ pub mod session;
+ pub mod contact;
++pub mod guide;
+ pub mod kb4;
+ pub mod livebuildcmd;
+ pub mod livecmd;
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -149,6 +149,7 @@
+                         depth: f.get("depth").and_then(|v| v.parse().ok()),
+                         seconds: num(&f, "seconds", 20.0),
+                         min_frames: num(&f, "min-frames", 3.0) as usize,
++                        move_seconds: num(&f, "move-seconds", 0.0),
+                         stand_seconds: num(&f, "stand-seconds", 5.0),
+                         pid: f.get("pid").and_then(|v| v.parse().ok()),
+                     };
+--- a/src/livebuildcmd.rs
++++ b/src/livebuildcmd.rs
+@@ -112,9 +112,12 @@
+             map.add_keyframe(ft, room_from_body, &pts);
+             if origin.is_none() {
+                 origin = Some(room_from_slam);
+-                eprintln!("First room keyframe captured; slowly lift the headset and look around.");
++                eprintln!("First room keyframe captured.");
+             }
+             added += 1;
++        }
++        if added > 0 {
++            crate::guide::progress("mapping", Some(start.elapsed().as_secs_f64() / a.seconds));
+         }
+         std::thread::sleep(Duration::from_millis(150));
+     }
+--- a/src/setupcmd.rs
++++ b/src/setupcmd.rs
+@@ -8,12 +8,11 @@
+
+ use crate::boundscmd;
+ use crate::calib;
+-use crate::headring;
++use crate::guide;
+ use crate::livecmd;
+ use crate::map;
+ use crate::setup::{self, RoomSetup};
+ use std::path::PathBuf;
+-use std::time::Duration;
+
+ /// Capture arguments.
+ pub struct CaptureArgs {
+@@ -41,6 +40,8 @@
+     pub seconds: f64,
+     /// Consistent frames needed (default 3).
+     pub min_frames: usize,
++    /// Time allowed to rise and move after recording floor contact.
++    pub move_seconds: f64,
+     /// Seconds to stand still at the centre before the head pose is read (default 5).
+     pub stand_seconds: f64,
+     /// Monado pid (default: the writer of the head ring).
+@@ -73,6 +74,12 @@
+         }
+         None => None,
+     };
++    if !a.move_seconds.is_finite() || !a.stand_seconds.is_finite()
++        || !(0.0..=300.0).contains(&a.move_seconds) || !(0.0..=300.0).contains(&a.stand_seconds) {
++        return Err("move and stand times must be between 0 and 300 seconds".into());
++    }
++    guide::move_to_position(a.move_seconds, a.keep_layout);
++    guide::progress("recognising", None);
+     let previous = if a.keep_layout {
+         Some(RoomSetup::load(&a.map)?.ok_or("there is no saved floor to adjust")?)
+     } else {
+@@ -92,18 +99,10 @@
+         a.seconds,
+         a.min_frames.max(3),
+     )?;
+-    println!(
+-        "Room recognised. Stand in the middle of the play space and look straight ahead; reading the head pose in {:.0} s...",
+-        a.stand_seconds
+-    );
+-    std::thread::sleep(Duration::from_secs_f64(a.stand_seconds.max(0.0)));
++    println!("Room recognised.");
+     fix.session.check(a.pid)?;
+-    let ring = headring::load(&ring_path)?;
+-    let sample = ring
+-        .iter()
+-        .rev()
+-        .find(|s| s.valid)
+-        .ok_or("no valid head sample in the ring")?;
++    let sample = guide::standing_pose(&ring_path, a.stand_seconds)?;
++    guide::progress("saving", None);
+     let room_from_body = fix.room_from_slam.compose(&sample.pose);
+     let centre = previous.as_ref().map_or([room_from_body.t[0], room_from_body.t[2]], |p| p.centre);
+     let yaw = previous.as_ref().map_or_else(|| map::yaw_of_mat(&room_from_body.r), |p| p.yaw);

@@ -1,0 +1,234 @@
+--- a/src/xrt/drivers/pimax_p3c/src/builder.rs
++++ b/src/xrt/drivers/pimax_p3c/src/builder.rs
+@@ -46,12 +46,15 @@
+     })
+ }
+ 
+-fn find_main_mcu(
++fn find_main_mcu<const DREAM_AIR_ONLY: bool>(
+     devices: &[*mut xrt_prober_device],
+ ) -> Option<(*mut xrt_prober_device, PimaxP3CDevice, PimaxP3CHmdDisplay)> {
+     devices.iter().copied().find_map(|d| {
+         let dev = unsafe { &*d };
+         if dev.bus != xrt_bus_type::XRT_BUS_TYPE_USB || u32::from(dev.vendor_id) != PIMAX_VID {
++            return None;
++        }
++        if DREAM_AIR_ONLY && u32::from(dev.product_id) != PIMAX_HID_PID_K11 {
+             return None;
+         }
+         model_of(u32::from(dev.product_id)).map(|(ty, model)| (d, ty, model))
+@@ -97,13 +100,13 @@
+     })
+ }
+ 
+-fn create_devices(
++fn create_devices<const DREAM_AIR_ONLY: bool>(
+     xp: *mut xrt_prober,
+     devices: &[*mut xrt_prober_device],
+     cap: usize,
+ ) -> Vec<*mut xrt_device> {
+     crate::live::init();
+-    let Some((main_mcu, device_type, model)) = find_main_mcu(devices) else {
++    let Some((main_mcu, device_type, model)) = find_main_mcu::<DREAM_AIR_ONLY>(devices) else {
+         return Vec::new();
+     };
+     let display_mcu = find_display_mcu(devices, device_type);
+@@ -116,7 +119,8 @@
+     let fitting = xdevs.len().min(cap);
+     xdevs.drain(fitting..).for_each(destroy);
+     #[cfg(XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE)]
+-    if !xdevs.is_empty() {
++    // Valve owns Lighthouse devices when this builder runs in vrserver.
++    if !DREAM_AIR_ONLY && !xdevs.is_empty() {
+         crate::lighthouse::add_devices(xp, devices, &mut xdevs, cap);
+     }
+     xdevs
+@@ -141,7 +145,7 @@
+     Ok(r)
+ }
+ 
+-unsafe extern "C" fn estimate_system(
++unsafe extern "C" fn estimate_system<const DREAM_AIR_ONLY: bool>(
+     _xb: *mut xrt_builder,
+     _config: *mut cJSON,
+     xp: *mut xrt_prober,
+@@ -149,7 +153,7 @@
+ ) -> xrt_result_t {
+     let estimate = unsafe { &mut *estimate };
+     *estimate = xrt_builder_estimate::default();
+-    match with_locked_list(xp, |devices| find_main_mcu(devices).is_some()) {
++    match with_locked_list(xp, |devices| find_main_mcu::<DREAM_AIR_ONLY>(devices).is_some()) {
+         Ok(found) => {
+             estimate.certain.head = found;
+             estimate.maybe.left = found;
+@@ -160,7 +164,7 @@
+     }
+ }
+ 
+-unsafe extern "C" fn open_system_impl(
++unsafe extern "C" fn open_system_impl<const DREAM_AIR_ONLY: bool>(
+     _xb: *mut xrt_builder,
+     _config: *mut cJSON,
+     xp: *mut xrt_prober,
+@@ -173,7 +177,7 @@
+     let tbo = unsafe { &mut *tbo };
+ 
+     let free = &mut xsysd.static_xdevs[xsysd.static_xdev_count..];
+-    let created = match with_locked_list(xp, |devices| create_devices(xp, devices, free.len())) {
++    let created = match with_locked_list(xp, |devices| create_devices::<DREAM_AIR_ONLY>(xp, devices, free.len())) {
+         Ok(created) => created,
+         Err(xret) => return xret,
+     };
+@@ -233,9 +237,18 @@
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn t_builder_pimax_p3c_create() -> *mut xrt_builder {
++    create_builder::<false>()
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn t_builder_pimax_dream_air_create() -> *mut xrt_builder {
++    create_builder::<true>()
++}
++
++fn create_builder<const DREAM_AIR_ONLY: bool>() -> *mut xrt_builder {
+     let tb = Box::new(t_builder {
+         base: xrt_builder {
+-            estimate_system: Some(estimate_system),
++            estimate_system: Some(estimate_system::<DREAM_AIR_ONLY>),
+             open_system: Some(t_builder_open_system_static_roles),
+             destroy: Some(destroy_builder),
+             identifier: c"pimax_p3c".as_ptr(),
+@@ -244,7 +257,7 @@
+             driver_identifier_count: DRIVER_LIST.0.len() as _,
+             ..Default::default()
+         },
+-        open_system_static_roles: Some(open_system_impl),
++        open_system_static_roles: Some(open_system_impl::<DREAM_AIR_ONLY>),
+     });
+     Box::into_raw(tb).cast::<xrt_builder>()
+ }
+--- a/src/xrt/targets/steamvr_drv/main.c
++++ b/src/xrt/targets/steamvr_drv/main.c
+@@ -9,6 +9,16 @@
+  */
+ 
+ #include "ovrd_interface.h"
++#include "target_lists.h"
++
++// The no-compositor instance links this target's list. Only the K11 builder can open devices.
++extern struct xrt_builder *
++t_builder_pimax_dream_air_create(void);
++
++static xrt_builder_create_func_t builders[] = {t_builder_pimax_dream_air_create, NULL};
++static xrt_auto_prober_create_func_t auto_probers[] = {NULL};
++struct xrt_prober_entry_lists target_lists = {.builders = builders, .auto_probers = auto_probers};
++
+ #include "xrt/xrt_config_os.h"
+ 
+ #if defined(XRT_OS_WINDOWS)
+--- a/src/xrt/targets/steamvr_drv/driver.vrdrivermanifest
++++ b/src/xrt/targets/steamvr_drv/driver.vrdrivermanifest
+@@ -6,6 +6,6 @@
+ 
+ 	"hmd_presence" :
+ 	[
+-		"*.*"
++		"34A4.0044"
+ 	]
+ }
+--- a/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
++++ b/src/xrt/state_trackers/steamvr_drv/ovrd_driver.cpp
+@@ -1279,7 +1279,12 @@
+ 	}
+ 	vr::VRProperties()->SetFloatProperty(m_ulPropertyContainer, vr::Prop_UserIpdMeters_Float, m_flIPD);
+ 	vr::VRProperties()->SetFloatProperty(m_ulPropertyContainer, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.f);
++	// SteamVR direct mode uses the EDID manufacturer word in little-endian byte order.
++	vr::VRProperties()->SetInt32Property(m_ulPropertyContainer, vr::Prop_EdidVendorID_Int32, 0xD242);
++	vr::VRProperties()->SetInt32Property(m_ulPropertyContainer, vr::Prop_EdidProductID_Int32, 0x1019);
+ 	vr::VRProperties()->SetFloatProperty(m_ulPropertyContainer, vr::Prop_DisplayFrequency_Float, m_flDisplayFrequency);
++	vr::VRProperties()->SetProperty(m_ulPropertyContainer, vr::Prop_DisplayAvailableFrameRates_Float_Array,
++	                                &m_flDisplayFrequency, sizeof(m_flDisplayFrequency), vr::k_unFloatPropertyTag);
+ 	vr::VRProperties()->SetFloatProperty( m_ulPropertyContainer, vr::Prop_SecondsFromVsyncToPhotons_Float, m_flSecondsFromVsyncToPhotons);
+ 
+ 	// return a constant that's not 0 (invalid) or 1 (reserved for Oculus)
+@@ -1488,10 +1493,8 @@
+ 	int scale = debug_get_num_option_scale_percentage();
+ 	float fscale = (float)scale / 100.f;
+ 
+-
+-
+-	*pnWidth = m_xdev->hmd->screens[0].w_pixels * fscale;
+-	*pnHeight = m_xdev->hmd->screens[0].h_pixels * fscale;
++	*pnWidth = m_xdev->hmd->views[0].display.w_pixels * fscale;
++	*pnHeight = m_xdev->hmd->views[0].display.h_pixels * fscale;
+ 
+ 	ovrd_log("Render Target Size: %dx%d (%fx)\n", *pnWidth, *pnHeight, fscale);
+ }
+@@ -1694,8 +1697,10 @@
+ 	xrt_system_devices_destroy(&m_xsysd);
+ 	xrt_system_destroy(&m_xsys);
+ 	m_xhmd = NULL;
+-	m_left->m_xdev = NULL;
+-	m_right->m_xdev = NULL;
++	delete m_left;
++	m_left = nullptr;
++	delete m_right;
++	m_right = nullptr;
+ 
+ 	if (m_xinst) {
+ 		xrt_instance_destroy(&m_xinst);
+@@ -1894,9 +1899,7 @@
+ 	if (0 == strcmp(vr::IServerTrackedDeviceProvider_Version, pInterfaceName)) {
+ 		return &g_serverDriverMonado;
+ 	}
+-	if (0 == strcmp(vr::IVRWatchdogProvider_Version, pInterfaceName)) {
+-		return &g_watchdogDriverMonado;
+-	}
++	// The sample watchdog wakes SteamVR on a timer without a hardware wake event.
+ 	// clang-format on
+ 
+ 	ovrd_log("Unimplemented interface: %s\n", pInterfaceName);
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/video.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/video.rs
+@@ -13,9 +13,19 @@
+ 
+ const GPU_ENV: &str = "PIMAX_GPU";
+ 
+-/// `PIMAX_GPU`: `nvidia` (default) or `amd`.
+-fn gpu_type() -> GpuType {
+-    match crate::util::option_str(GPU_ENV).map(|v| v.trim().to_ascii_lowercase()) {
++/// OpenXR and SteamVR share the same read-only DRM probe for the full Dream Air.
++fn gpu_type(model: PimaxP3CHmdDisplay) -> Result<GpuType, std::io::Error> {
++    let mut gpu = crate::util::option_str(GPU_ENV);
++    if model == PimaxP3CHmdDisplay::DreamAir && gpu.is_none() {
++        let output = std::process::Command::new(env!("PIMAX_GPU_PYTHON"))
++            .args(["-I", env!("PIMAX_GPU_PROBE")])
++            .output()?;
++        if !output.status.success() {
++            return Err(std::io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
++        }
++        gpu = Some(String::from_utf8_lossy(&output.stdout).into_owned());
++    }
++    Ok(match gpu.map(|v| v.trim().to_ascii_lowercase()) {
+         None => GpuType::Nvidia,
+         Some(v) if v.is_empty() || v == "nvidia" => GpuType::Nvidia,
+         Some(v) if v == "amd" => GpuType::Amd,
+@@ -23,7 +33,7 @@
+             warn!("{GPU_ENV}={v}: expected nvidia or amd; using nvidia");
+             GpuType::Nvidia
+         }
+-    }
++    })
+ }
+ 
+ // The full Dream Air handles the OLED power request on its mainboard,
+@@ -44,7 +54,7 @@
+ 
+ /// Starts video and returns the refresh rate sent to the headset.
+ pub(super) fn start_video(cmd: &CommandDevice, model: PimaxP3CHmdDisplay, serial: &str) -> Result<u8, Error> {
+-    cmd.query(&CmdVideoCtrl::SetWorkMode(gpu_type()))?;
++    cmd.query(&CmdVideoCtrl::SetWorkMode(gpu_type(model)?))?;
+     match cmd.query(&CmdGetVideoCtrlInfo) {
+         Ok(payload) => debug!("GetVideoCtrlInfo -> {payload:02X?}"),
+         Err(e) => warn!("GetVideoCtrlInfo: {e}"),

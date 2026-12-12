@@ -1,0 +1,160 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/mod.rs
+@@ -4,6 +4,8 @@
+ pub mod frame;
+ pub mod passthrough;
+ mod tap;
++mod recall;
++mod viewpoint;
+ 
+ use crate::device::tracking::Tracking;
+ use crate::util::now_ns;
+@@ -48,6 +50,7 @@
+             ir_sinks.len()
+         );
+         let passthrough = PassthroughSink::open(calibration, tracking.display_in_imu());
++        let tap = FrameTap::new(calibration, tracking.display_in_imu());
+         let source = self.source.insert(Box::new(CameraSource {
+             base: xrt_frame_sink { push_frame: Some(receive_frame) },
+             tracking,
+@@ -59,7 +62,7 @@
+             stale_visual: 0,
+             visual_exposure: VisualAutoExposure::new(),
+             ir_exposure: IrAutoExposure,
+-            tap: FrameTap::new(),
++            tap,
+             passthrough,
+         }));
+         // The hub has a single layout and its frame rate is set over HID, so any mode will do.
+@@ -177,7 +180,9 @@
+         trace!("pushing frame to SLAM tracker");
+         push_cams(band, &self.visual_sinks);
+         if let Some(tap) = &mut self.tap {
+-            tap.push(timestamp_ns, band);
++            if !tap.push(timestamp_ns, band) {
++                self.tap = None;
++            }
+         }
+         if let Some(pt) = self.passthrough.as_mut() {
+             pt.push(band, timestamp_ns);
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/tap.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/tap.rs
+@@ -15,6 +15,10 @@
+ //! Eight slots, round robin. Nothing is written unless the variable is set.
+ 
+ use super::frame::FrameRef;
++use super::{recall, viewpoint};
++use monado_sys::xrt_pose;
++use pimax_protocol::calibration::SlamCalibration;
++use std::process::Child;
+ use crate::util::{env_flag_enabled, runtime_dir};
+ use pimax_protocol::camera::{CAM_H, CAM_W, N_CAMS};
+ use std::fs::{File, OpenOptions};
+@@ -36,14 +40,23 @@
+ pub struct FrameTap {
+     file: File,
+     seq: u32,
++    frames: PathBuf,
++    rig: PathBuf,
++    room: Option<PathBuf>,
++    matcher: Option<Child>,
++    gate: viewpoint::SearchGate,
+ }
+ 
+ impl FrameTap {
+-    pub fn new() -> Option<FrameTap> {
+-        if !env_flag_enabled("PIMAX_ROOMMAP_FRAMES", "PIMAX_ROOMMAP", true) {
++    pub fn new(calibration: Option<&SlamCalibration>, display_in_imu: xrt_pose) -> Option<FrameTap> {
++        let room = recall::saved_room();
++        if !env_flag_enabled("PIMAX_ROOMMAP_FRAMES", "PIMAX_ROOMMAP", room.is_some()) {
+             return None;
+         }
+-        let p = path();
++        let rig = recall::write_rig(calibration?, display_in_imu).map_err(|e| warn!("room rig: {e}")).ok()?;
++        let p = if room.is_some() {
++            runtime_dir().join(format!("pimax-room-{}.frames", std::process::id()))
++        } else { path() };
+         let mut file = OpenOptions::new()
+             .read(true)
+             .write(true)
+@@ -71,10 +84,43 @@
+         file.seek(SeekFrom::Start(0)).ok()?;
+         file.write_all(&hdr).ok()?;
+         info!("room-map frame tap: {}", p.display());
+-        Some(FrameTap { file, seq: 1 })
++        Some(FrameTap { file, seq: 1, frames: p, rig, room, matcher: None, gate: Default::default() })
+     }
+ 
+-    pub fn push(&mut self, ts_ns: i64, band: &FrameRef) {
++    pub fn push(&mut self, ts_ns: i64, band: &FrameRef) -> bool {
++        if self.room.is_some() {
++            let now = crate::util::now_ns();
++            if let Some(child) = self.matcher.as_mut() {
++                match child.try_wait() {
++                    Ok(Some(status)) if status.success() => {
++                        info!("saved room restored");
++                        return false;
++                    }
++                    Ok(Some(status)) => {
++                        warn!("room not recognised ({status}); waiting for tracking or a new viewpoint");
++                        self.matcher = None;
++                        self.gate.pause(now, recall::tracked_head(now).is_some());
++                        // Drop the previous attempt's camera images while the headset is still.
++                        if let Err(e) = self.file.set_len(HDR as u64) {
++                            warn!("clearing room camera buffer: {e}");
++                            return false;
++                        }
++                        return true;
++                    }
++                    Err(e) => { warn!("room matcher: {e}"); return false; }
++                    Ok(None) => {}
++                }
++            } else if !self.gate.ready(now, || recall::tracked_head(now)) {
++                return true;
++            } else {
++                // Extending a truncated ring provides empty slots for the new attempt.
++                let slot = 16 + CAM_W * CAM_H * N_CAMS;
++                if let Err(e) = self.file.set_len((HDR + SLOTS * slot) as u64) {
++                    warn!("starting room camera buffer: {e}");
++                    return false;
++                }
++            }
++        }
+         let mut buf = Vec::with_capacity(CAM_W * CAM_H * N_CAMS);
+         for i in 0..N_CAMS {
+             let cam = band.cams(i, 1);
+@@ -83,7 +129,7 @@
+             }
+         }
+         if buf.len() != CAM_W * CAM_H * N_CAMS {
+-            return;
++            return true;
+         }
+         self.seq = self.seq.wrapping_add(2);
+         let slot = (self.seq as usize) % SLOTS;
+@@ -100,5 +146,25 @@
+         self.seq = self.seq.wrapping_add(1);
+         let _ = self.file.seek(SeekFrom::Start(8));
+         let _ = self.file.write_all(&self.seq.to_le_bytes());
++        if self.matcher.is_none() && let Some(room) = self.room.as_ref() {
++            info!("recognising saved room");
++            self.matcher = recall::restore(room, &self.rig, &self.frames)
++                .map_err(|e| warn!("start room matcher: {e}")).ok();
++            return self.matcher.is_some();
++        }
++        true
++    }
++}
++
++impl Drop for FrameTap {
++    fn drop(&mut self) {
++        if let Some(child) = self.matcher.as_mut() {
++            let _ = child.kill();
++            let _ = child.wait();
++        }
++        if self.room.is_some() {
++            let _ = std::fs::remove_file(&self.frames);
++        }
++        let _ = std::fs::remove_file(&self.rig);
+     }
+ }

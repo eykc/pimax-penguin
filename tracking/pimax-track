@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Sample the Dream Air's OpenXR head pose and count fresh Basalt measurements."""
+
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+
+
+def measurements(path, start_ns, end_ns):
+    if not path.exists():
+        return []
+    points = {}
+    with path.open() as stream:
+        rows = csv.reader(line for line in stream if line.strip() and not line.startswith("#"))
+        for row in rows:
+            timestamp = int(row[0])
+            if start_ns <= timestamp <= end_ns:
+                xyz = tuple(map(float, row[1:4]))
+                if len(xyz) != 3 or not all(map(math.isfinite, xyz)):
+                    raise ValueError("invalid position in tracking.csv")
+                points[timestamp] = xyz
+    return sorted(points.items())
+
+
+def stationary_metrics(points, window_ns, limit_m, resets):
+    radius = None
+    enough_data = False
+    if len(points) >= 2:
+        first = points[0][0]
+        early = [xyz for t, xyz in points if t - first < 1_000_000_000]
+        anchor = tuple(statistics.median(axis) for axis in zip(*early))
+        distances = sorted(math.dist(anchor, xyz) for _, xyz in points)
+        radius = distances[math.ceil(.95 * len(distances)) - 1]
+        max_gap = max(b[0] - a[0] for a, b in zip(points, points[1:]))
+        enough_data = points[-1][0] - first >= .8 * window_ns and max_gap <= 1_000_000_000
+    return {"stationary_limit_m": limit_m, "stationary_p95_radius_m": radius,
+            "stationary_coverage_ok": enough_data, "session_slam_resets": resets,
+            "stationary_passed": enough_data and resets == 0 and radius <= limit_m}
+
+
+def run_probe(helper, seconds, metrics, environment, stationary):
+    command = [helper, str(seconds), metrics]
+    if not stationary:
+        return subprocess.run(command, env=environment, stdout=sys.stderr, timeout=seconds + 45), None
+
+    # Keep the watchdog on and include each reset in the session's verdict.
+    environment.update(SLAM_RUNAWAY_WATCHDOG="1", SLAM_LOG="warn")
+    resets = 0
+    with tempfile.TemporaryFile(dir=metrics.parent) as log:
+        try:
+            result = subprocess.run(command, env=environment, stdout=log, stderr=log, timeout=seconds + 45)
+        finally:
+            log.seek(0)
+            for line in log:
+                sys.stderr.buffer.write(line)
+                if b"SLAM runaway detected (" in line or b"Detected spontaneous SLAM reset" in line:
+                    resets += 1
+    return result, resets
+
+
+def summarize(report, times):
+    start = report.pop("start_ns")
+    end = report.pop("end_ns")
+    last_tracked = report.pop("last_tracked_ns")
+    report["window_seconds"] = round((end - start) / 1e9, 3)
+    if report["fully_tracked"] == 0:
+        report["position_changes"] = None
+        report["max_displacement_m"] = None
+        report["position_delta_m"] = None
+    report["last_tracked_age_ms"] = round((end - last_tracked) / 1e6, 1) if last_tracked else None
+    report["slam_measurements"] = len(times)
+    report["slam_span_seconds"] = round((times[-1] - times[0]) / 1e9, 3) if times else None
+    report["last_slam_age_ms"] = round((end - times[-1]) / 1e6, 1) if times else None
+    # A stationary headset can keep producing fresh visual-inertial poses.
+    report["tracking_verified"] = (report["fully_tracked"] >= 2 and len(times) >= 2
+                                   and end - min(last_tracked, times[-1]) <= 1_000_000_000)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=10, help="pose observation window, 1–60 s")
+    parser.add_argument("--stationary-limit-m", type=float, metavar="METERS",
+                        help="check the headset at rest against this position tolerance (at least 5 s)")
+    parser.add_argument("--runtime", type=Path, default=os.environ.get("XR_RUNTIME_JSON"),
+                        help="absolute path to the Pimax Monado runtime (or set XR_RUNTIME_JSON)")
+    args = parser.parse_args()
+    if not 1 <= args.seconds <= 60:
+        parser.error("--seconds must be between 1 and 60")
+    if args.stationary_limit_m is not None and (
+            not math.isfinite(args.stationary_limit_m) or args.stationary_limit_m <= 0 or args.seconds < 5):
+        parser.error("a stationary test requires a positive finite limit and at least 5 seconds")
+    if not args.runtime or not args.runtime.is_absolute() or not args.runtime.is_file():
+        parser.error("supply an existing runtime manifest with --runtime or XR_RUNTIME_JSON")
+
+    with tempfile.TemporaryDirectory(prefix="pimax-track-") as directory:
+        scratch = Path(directory)
+        metrics = scratch / "summary.json"
+        environment = dict(os.environ, XR_RUNTIME_JSON=str(args.runtime), TMPDIR=directory,
+                           SLAM_WRITE_CSVS="1", SLAM_CSV_PATH=directory, PIMAX_ROOMMAP_FRAMES="0")
+        helper = Path(__file__).resolve().with_name("pimax-pose")
+        try:
+            result, resets = run_probe(helper, args.seconds, metrics, environment, args.stationary_limit_m is not None)
+            if result.returncode:
+                return 1
+            report = json.loads(metrics.read_text())
+            points = measurements(scratch / "tracking.csv", report["start_ns"], report["end_ns"])
+            window = report["end_ns"] - report["start_ns"]
+            summarize(report, [timestamp for timestamp, _ in points])
+            if args.stationary_limit_m is not None:
+                report.update(stationary_metrics(points, window, args.stationary_limit_m, resets))
+                report["stationary_passed"] &= report["tracking_verified"]
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            parser.exit(1, f"pimax-track: {error}\n")
+
+    print(json.dumps(report), flush=True)
+    return 0 if report["tracking_verified"] and report.get("stationary_passed", True) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

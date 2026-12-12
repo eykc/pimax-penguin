@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Show one blue bar and two amber bars on an already-active Dream Air X11 output."""
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+import select
+import signal
+import sys
+import time
+
+from Xlib import X, Xatom, Xutil, display
+from Xlib.ext import randr
+
+
+@dataclass(frozen=True)
+class Output:
+    name: str
+    id: int
+    hmd_edid: bool
+    crtc: int
+    rect: tuple
+    mode: int
+
+
+def headset_edid(raw):
+    base = bytes(raw[:128])
+    return (len(base) == 128 and base[:12] == bytes.fromhex("00ffffffffffff0042d21910")
+            and sum(base) % 256 == 0)
+
+
+def overlaps(first, second):
+    x, y, w, h = first
+    xx, yy, ww, hh = second
+    return x < xx + ww and xx < x + w and y < yy + hh and yy < y + h
+
+
+def choose(outputs, primary):
+    matches = [item for item in outputs if item.hmd_edid]
+    if len(matches) != 1:
+        raise ValueError(f"expected one connected PVR:1019 output, found {len(matches)}")
+    target, = matches
+    if not target.crtc or not target.mode or target.rect[2:] != (7104, 3840):
+        raise ValueError(f"{target.name} needs an active 7104x3840 mode")
+    if target.id == primary:
+        raise ValueError(f"{target.name} is the primary output")
+    others = [item for item in outputs if item.crtc and item.mode and item.id != target.id]
+    if not others:
+        raise ValueError("a separate active desktop output is required")
+    if any(overlaps(target.rect, item.rect) for item in others):
+        raise ValueError(f"{target.name} overlaps another active output")
+    return target
+
+
+def active_target(dpy, root):
+    resources = root.xrandr_get_screen_resources_current()
+    edid = dpy.intern_atom("EDID", only_if_exists=True)
+    outputs = []
+    for output_id in resources.outputs:
+        info = dpy.xrandr_get_output_info(output_id, resources.config_timestamp)
+        if info.status != randr.SetConfigSuccess:
+            raise ValueError("output layout changed during discovery")
+        if info.connection != randr.Connected and not info.crtc:
+            continue
+        match = False
+        if edid and info.connection == randr.Connected:
+            prop = dpy.xrandr_get_output_property(output_id, edid, Xatom.INTEGER, 0, 32)
+            match = prop.property_type == Xatom.INTEGER and headset_edid(prop.value)
+        rect = (0, 0, 0, 0)
+        mode_id = 0
+        if info.crtc:
+            crtc = dpy.xrandr_get_crtc_info(info.crtc, resources.config_timestamp)
+            if crtc.status != randr.SetConfigSuccess:
+                raise ValueError("CRTC layout changed during discovery")
+            rect = (crtc.x, crtc.y, crtc.width, crtc.height)
+            mode_id = crtc.mode
+            if match and crtc.rotation != randr.Rotate_0:
+                raise ValueError("the headset output is rotated or reflected")
+        outputs.append(Output(info.name, output_id, match, info.crtc, rect, mode_id))
+    target = choose(outputs, root.xrandr_get_output_primary().output)
+    mode = next(item for item in resources.modes if item.id == target.mode)
+    if (mode.width, mode.height) != target.rect[2:]:
+        raise ValueError("headset scanout mode differs from its X11 geometry")
+    for item in outputs:
+        if not item.mode:
+            continue
+        # A scaled or panning desktop can sample pixels outside its CRTC rectangle.
+        transform = dpy.xrandr_get_crtc_transform(item.crtc).current_transform
+        for row in range(1, 4):
+            for col in range(1, 4):
+                if getattr(transform, f"matrix{row}{col}") != (65536 if row == col else 0):
+                    raise ValueError(f"{item.name} has a non-identity RandR transform")
+        pan = dpy.xrandr_get_panning(item.crtc)
+        if ((pan.width and (pan.left, pan.width) != (item.rect[0], item.rect[2])) or
+                (pan.height and (pan.top, pan.height) != (item.rect[1], item.rect[3]))):
+            raise ValueError(f"{item.name} uses a different panning rectangle")
+    if not mode.h_total or not mode.v_total or not mode.dot_clock:
+        raise ValueError("missing current video timing")
+    hz = mode.dot_clock / (mode.h_total * mode.v_total)
+    if mode.flags & randr.Interlace:
+        hz *= 2
+    if mode.flags & randr.DoubleScan:
+        hz /= 2
+    return target, round(hz, 3)
+
+
+def show(dpy, rect, seconds):
+    screen = dpy.screen()
+    root = screen.root
+    x, y, w, h = rect
+    bounds = root.get_geometry()
+    if x < 0 or y < 0 or x + w > bounds.width or y + h > bounds.height:
+        raise ValueError("headset rectangle lies outside the X11 screen")
+    win = root.create_window(x, y, w, h, 0, X.CopyFromParent, X.InputOutput,
+                             X.CopyFromParent, background_pixel=screen.black_pixel,
+                             override_redirect=True, event_mask=X.ExposureMask)
+    try:
+        win.set_wm_name("Pimax Penguin display test")
+        win.set_wm_hints(flags=Xutil.InputHint, input=0)
+        blue = win.create_gc(foreground=screen.default_colormap.alloc_named_color("#284f5c").pixel)
+        amber = win.create_gc(foreground=screen.default_colormap.alloc_named_color("#634722").pixel)
+
+        def draw():
+            for center, gc in ((w // 4, blue), (3 * w // 4 - 160, amber),
+                               (3 * w // 4 + 160, amber)):
+                win.fill_rectangle(gc, center - 60, h // 2 - 360, 120, 720)
+            dpy.flush()
+
+        win.map()
+        draw()
+        dpy.sync()
+        geom = win.get_geometry()
+        origin = root.translate_coords(win, 0, 0)
+        mapped = (origin.x, origin.y, geom.width, geom.height)
+        if mapped != rect or win.get_attributes().map_state != X.IsViewable:
+            raise ValueError("X11 did not map the requested headset rectangle")
+
+        end = time.monotonic() + seconds
+        while True:
+            while dpy.pending_events():
+                event = dpy.next_event()
+                if event.type != X.Expose:
+                    raise ValueError("display layout changed during the pattern")
+                if event.count == 0:
+                    draw()
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return mapped
+            select.select([dpy.fileno()], [], [], remaining)
+    finally:
+        win.destroy()
+        dpy.sync()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, choices=range(1, 31), metavar="1..30", default=5)
+    args = parser.parse_args()
+    # A broken X connection can block a synchronous request. Closing the
+    # client also destroys its window if the server stops answering.
+    signal.alarm(args.seconds + 5)
+    try:
+        if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+            raise ValueError("this pattern requires a native X11 session")
+        dpy = display.Display()
+        try:
+            root = dpy.screen().root
+            root.xrandr_select_input(randr.RRScreenChangeNotifyMask | randr.RRCrtcChangeNotifyMask
+                                     | randr.RROutputChangeNotifyMask | randr.RROutputPropertyNotifyMask)
+            # Selecting for events can enqueue an initial screen-change notice.
+            dpy.sync()
+            while dpy.pending_events():
+                dpy.next_event()
+            target, hz = active_target(dpy, root)
+            geometry = show(dpy, target.rect, args.seconds)
+            print(json.dumps(dict(x11_viewable=True, output=target.name, edid="PVR:1019",
+                                  xywh=geometry, refresh_hz=hz, seconds=args.seconds)))
+        finally:
+            dpy.close()
+    except Exception as error:
+        print(json.dumps(dict(x11_viewable=False, error=str(error))))
+        return 1
+    finally:
+        signal.alarm(0)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

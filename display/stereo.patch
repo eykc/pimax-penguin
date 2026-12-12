@@ -1,0 +1,203 @@
+--- a/src/tests/hello_xr/graphicsplugin.h
++++ b/src/tests/hello_xr/graphicsplugin.h
+@@ -15,6 +15,8 @@
+
+ // Wraps a graphics API so the main openxr program can be graphics API-independent.
+ struct IGraphicsPlugin {
++    uint32_t viewIndex = 0;
++
+     virtual ~IGraphicsPlugin() = default;
+
+     // OpenXR extensions required by this graphics API.
+--- a/src/tests/hello_xr/openxr_program.cpp
++++ b/src/tests/hello_xr/openxr_program.cpp
+@@ -957,6 +957,10 @@
+         frameEndInfo.layerCount = (uint32_t)layers.size();
+         frameEndInfo.layers = layers.data();
+         CHECK_XRCMD(xrEndFrame(m_session, &frameEndInfo));
++        if (!m_reportedStereo && layer.viewCount == 2 && !layers.empty()) {
++            Log::Write(Log::Level::Info, "Submitted stereo color pattern: left teal with one bar, right amber with two.");
++            m_reportedStereo = true;
++        }
+     }
+
+     bool RenderLayer(XrTime predictedDisplayTime, std::vector<XrCompositionLayerProjectionView>& projectionLayerViews,
+@@ -986,46 +990,6 @@
+         projectionLayerViews.resize(viewCountOutput);
+         if (m_supportsDepthLayer) {
+             depthInfos.resize(viewCountOutput);
+-        }
+-
+-        // For each locatable space that we want to visualize, render a 25cm cube.
+-        std::vector<Cube> cubes;
+-
+-        for (XrSpace visualizedSpace : m_visualizedSpaces) {
+-            XrSpaceLocation spaceLocation{XR_TYPE_SPACE_LOCATION};
+-            res = xrLocateSpace(visualizedSpace, m_appSpace, predictedDisplayTime, &spaceLocation);
+-            CHECK_XRRESULT(res, "xrLocateSpace");
+-            if (XR_UNQUALIFIED_SUCCESS(res)) {
+-                if ((spaceLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+-                    (spaceLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+-                    cubes.push_back(Cube{spaceLocation.pose, {0.25f, 0.25f, 0.25f}});
+-                }
+-            } else {
+-                Log::Write(Log::Level::Verbose, Fmt("Unable to locate a visualized reference space in app space: %d", res));
+-            }
+-        }
+-
+-        // Render a 10cm cube scaled by grabAction for each hand. Note renderHand will only be
+-        // true when the application has focus.
+-        for (auto hand : {Side::LEFT, Side::RIGHT}) {
+-            XrSpaceLocation spaceLocation{XR_TYPE_SPACE_LOCATION};
+-            res = xrLocateSpace(m_input.handSpace[hand], m_appSpace, predictedDisplayTime, &spaceLocation);
+-            CHECK_XRRESULT(res, "xrLocateSpace");
+-            if (XR_UNQUALIFIED_SUCCESS(res)) {
+-                if ((spaceLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+-                    (spaceLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+-                    float scale = 0.1f * m_input.handScale[hand];
+-                    cubes.push_back(Cube{spaceLocation.pose, {scale, scale, scale}});
+-                }
+-            } else {
+-                // Tracking loss is expected when the hand is not active so only log a message
+-                // if the hand is active.
+-                if (m_input.handActive[hand] == XR_TRUE) {
+-                    const char* handName[] = {"left", "right"};
+-                    Log::Write(Log::Level::Verbose,
+-                               Fmt("Unable to locate %s hand action space in app space: %d", handName[hand], res));
+-                }
+-            }
+         }
+
+         // Render view to the appropriate part of the swapchain image.
+@@ -1065,7 +1029,8 @@
+
+             const XrSwapchainImageBaseHeader* const swapchainImage =
+                 m_swapchainImages[viewSwapchain.handle]->GetGenericColorImage(swapchainImageIndex);
+-            m_graphicsPlugin->RenderView(projectionLayerViews[i], swapchainImage, m_colorSwapchainFormat, cubes);
++            m_graphicsPlugin->viewIndex = i;
++            m_graphicsPlugin->RenderView(projectionLayerViews[i], swapchainImage, m_colorSwapchainFormat, {});
+
+             XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+             CHECK_XRCMD(xrReleaseSwapchainImage(viewSwapchain.handle, &releaseInfo));
+@@ -1089,6 +1054,7 @@
+     std::shared_ptr<IGraphicsPlugin> m_graphicsPlugin;
+     XrInstance m_instance{XR_NULL_HANDLE};
+     XrSession m_session{XR_NULL_HANDLE};
++    bool m_reportedStereo = false;
+     XrSpace m_appSpace{XR_NULL_HANDLE};
+     XrSystemId m_systemId{XR_NULL_SYSTEM_ID};
+
+--- a/src/tests/hello_xr/graphicsplugin_vulkan.cpp
++++ b/src/tests/hello_xr/graphicsplugin_vulkan.cpp
+@@ -825,7 +825,7 @@
+     }
+
+     void RenderView(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
+-                    int64_t /*swapchainFormat*/, const std::vector<Cube>& cubes) override {
++                    int64_t /*swapchainFormat*/, const std::vector<Cube>& /*cubes*/) override {
+         CHECK(layerView.subImage.imageArrayIndex == 0);  // Texture arrays not supported.
+
+         VulkanSwapchainImageData* swapchainData;
+@@ -858,57 +858,31 @@
+
+         vkCmdBeginRenderPass(m_cmdBuffer.buf, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+-        swapchainData->BindPipeline(m_cmdBuffer.buf, imageArrayIndex);
+-
+-        // Bind and clear eye render target
+-        static std::array<VkClearValue, 2> clearValues;
+-        clearValues[0].color.float32[0] = m_clearColor[0];
+-        clearValues[0].color.float32[1] = m_clearColor[1];
+-        clearValues[0].color.float32[2] = m_clearColor[2];
+-        clearValues[0].color.float32[3] = m_clearColor[3];
+-        clearValues[1].depthStencil.depth = 1.0f;
+-        clearValues[1].depthStencil.stencil = 0;
+-        renderPassBeginInfo.clearValueCount = (uint32_t)clearValues.size();
+-        renderPassBeginInfo.pClearValues = clearValues.data();
+-
+-        std::array<VkClearAttachment, 2> clearAttachments{{
+-            {VK_IMAGE_ASPECT_COLOR_BIT, 0, clearValues[0]},
+-            {secondAttachmentAspect, 0, clearValues[1]},
+-        }};
+-
+-        // imageArrayIndex already included in the VkImageView
+-        VkClearRect clearRect{renderArea, 0, 1};
+-        vkCmdClearAttachments(m_cmdBuffer.buf, 2, &clearAttachments[0], 1, &clearRect);
+-
+-        // Bind index and vertex buffers
+-        vkCmdBindIndexBuffer(m_cmdBuffer.buf, m_drawBuffer.idx.buf, 0, VK_INDEX_TYPE_UINT16);
+-
+-        VkDeviceSize offset = 0;
+-        vkCmdBindVertexBuffers(m_cmdBuffer.buf, 0, 1, &m_drawBuffer.vtx.buf, &offset);
+-
+-        // Compute the view-projection transform.
+-        // Note all matrixes (including OpenXR's) are column-major, right-handed.
+-        const auto& pose = layerView.pose;
+-        XrMatrix4x4f proj;
+-        XrMatrix4x4f_CreateProjectionFov(&proj, GRAPHICS_VULKAN, layerView.fov, 0.05f, 100.0f);
+-        XrMatrix4x4f toView;
+-        XrMatrix4x4f_CreateFromRigidTransform(&toView, &pose);
+-        XrMatrix4x4f view;
+-        XrMatrix4x4f_InvertRigidBody(&view, &toView);
+-        XrMatrix4x4f vp;
+-        XrMatrix4x4f_Multiply(&vp, &proj, &view);
+-
+-        // Render each cube
+-        for (const Cube& cube : cubes) {
+-            // Compute the model-view-projection transform and push it.
+-            XrMatrix4x4f model;
+-            XrMatrix4x4f_CreateTranslationRotationScale(&model, &cube.Pose.position, &cube.Pose.orientation, &cube.Scale);
+-            XrMatrix4x4f mvp;
+-            XrMatrix4x4f_Multiply(&mvp, &vp, &model);
+-            vkCmdPushConstants(m_cmdBuffer.buf, m_pipelineLayout.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(mvp.m), &mvp.m[0]);
+-
+-            // Draw the cube.
+-            vkCmdDrawIndexed(m_cmdBuffer.buf, m_drawBuffer.count.idx, 1, 0, 0, 0);
++        // Primary stereo orders views left, then right. Fill the entire eye image.
++        CHECK(viewIndex < 2);
++        const bool left = viewIndex == 0;
++        VkClearAttachment fill{};
++        fill.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++        fill.clearValue.color = left ? VkClearColorValue{{0.03f, 0.65f, 0.65f, 1.0f}}
++                                     : VkClearColorValue{{0.95f, 0.48f, 0.03f, 1.0f}};
++        VkClearRect full{renderArea, 0, 1};
++        VkClearAttachment depth{};
++        depth.aspectMask = secondAttachmentAspect;
++        depth.clearValue.depthStencil = {1.0f, 0};
++        const VkClearAttachment background[] = {fill, depth};
++        vkCmdClearAttachments(m_cmdBuffer.buf, 2, background, 1, &full);
++
++        // One white vertical bar centered in the left eye, two in the right.
++        fill.clearValue.color = {{1.0f, 1.0f, 1.0f, 1.0f}};
++        const auto width = r.extent.width;
++        const auto height = r.extent.height;
++        for (int bar = 0; bar < (left ? 1 : 2); ++bar) {
++            const auto center = width / 2 + (left ? 0 : (bar == 0 ? -width / 12 : width / 12));
++            VkClearRect mark{};
++            mark.rect.offset = {r.offset.x + center - width / 48, r.offset.y + 3 * height / 8};
++            mark.rect.extent = {uint32_t(width / 24), uint32_t(height / 4)};
++            mark.layerCount = 1;
++            vkCmdClearAttachments(m_cmdBuffer.buf, 1, &fill, 1, &mark);
+         }
+
+         vkCmdEndRenderPass(m_cmdBuffer.buf);
+--- a/src/tests/hello_xr/options.h
++++ b/src/tests/hello_xr/options.h
+@@ -53,7 +53,7 @@
+ }
+
+ struct Options {
+-    std::string GraphicsPlugin;
++    std::string GraphicsPlugin{"Vulkan2"};
+
+     std::string FormFactor{"Hmd"};
+
+@@ -61,7 +61,7 @@
+
+     std::string EnvironmentBlendMode{"Opaque"};
+
+-    std::string AppSpace{"Local"};
++    std::string AppSpace{"View"};
+
+     struct {
+         XrFormFactor FormFactor{XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};

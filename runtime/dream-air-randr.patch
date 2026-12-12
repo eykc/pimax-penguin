@@ -1,0 +1,289 @@
+--- a/src/xrt/compositor/main/comp_compositor.c
++++ b/src/xrt/compositor/main/comp_compositor.c
+@@ -66,6 +66,9 @@
+ #include "util/comp_vulkan.h"
+ #include "main/comp_compositor.h"
+ #include "main/comp_frame.h"
++#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
++#include "main/comp_window_dream_air.h"
++#endif
+ 
+ #ifdef XRT_FEATURE_WINDOW_PEEK
+ #include "main/comp_window_peek.h"
+@@ -1005,6 +1008,11 @@
+ 		if (compositor_try_window(c, ctf)) {
+ 			return true;
+ 		}
++#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
++		if (ctf == &comp_target_factory_direct_randr && is_dream_air(c->xdev) && getenv("DISPLAY")) {
++			return false; // Do not fall back to a desktop window after a missing Dream Air.
++		}
++#endif
+ 	}
+ 
+ 	// Nothing worked, giving up.
+--- a/src/xrt/compositor/main/comp_window_direct.c
++++ b/src/xrt/compositor/main/comp_window_direct.c
+@@ -10,6 +10,9 @@
+ 
+ 
+ #include "comp_window_direct.h"
++#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
++#include "main/comp_window_dream_air.h"
++#endif
+ 
+ #include "util/u_misc.h"
+ 
+@@ -155,6 +158,26 @@
+ 		chosen_mode = desired_mode;
+ 	}
+ 
++#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
++	if (ct->c->target_factory == &comp_target_factory_direct_randr && is_dream_air(ct->c->xdev)) {
++		// Hotplug may replace the mode list between RandR discovery and Vulkan acquisition.
++		int first = desired_mode >= 0 && desired_mode < (int)mode_count ? desired_mode : 0;
++		int end = desired_mode == first ? first + 1 : (int)mode_count;
++		for (chosen_mode = first; chosen_mode < end; ++chosen_mode) {
++			VkDisplayModeParametersKHR mode = mode_properties[chosen_mode].parameters;
++			if (dream_air_mode_matches(ct->c->xdev, mode.visibleRegion.width, mode.visibleRegion.height,
++			                           mode.refreshRate)) {
++				break;
++			}
++		}
++		if (chosen_mode == end) {
++			COMP_ERROR(ct->c, "Dream Air native mode missing from the Vulkan display");
++			free(mode_properties);
++			return VK_NULL_HANDLE;
++		}
++	}
++#endif
++
+ 	VkDisplayModePropertiesKHR props = mode_properties[chosen_mode];
+ 
+ 	COMP_DEBUG(ct->c, "found display mode %dx%d@%.2f", props.parameters.visibleRegion.width,
+--- a/src/xrt/compositor/main/comp_window_direct_randr.c
++++ b/src/xrt/compositor/main/comp_window_direct_randr.c
+@@ -14,6 +14,9 @@
+ #include <X11/extensions/Xrandr.h>
+ 
+ #include "util/u_misc.h"
++#include "util/u_time.h"
++#include "os/os_time.h"
++#include "main/comp_window_dream_air.h"
+ 
+ #include "main/comp_window_direct.h"
+ 
+@@ -139,12 +142,9 @@
+ 	for (uint32_t i = 0; i < w_direct->display_count; i++) {
+ 		struct comp_window_direct_randr_display *d = &w_direct->displays[i];
+ 
+-		if (d->display == VK_NULL_HANDLE) {
+-			continue;
++		if (d->display != VK_NULL_HANDLE) {
++			vk->vkReleaseDisplayEXT(vk->physical_device, d->display);
+ 		}
+-
+-		vk->vkReleaseDisplayEXT(vk->physical_device, d->display);
+-		d->display = VK_NULL_HANDLE;
+ 		free(d->name);
+ 	}
+ 
+@@ -189,14 +189,29 @@
+ 
+ 	xcb_connection_t *connection = XGetXCBConnection(w_direct->dpy);
+ 
+-	xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(connection));
+-
+-	while (iter.rem > 0 && w_direct->display_count == 0) {
+-		w_direct->screen = iter.data;
+-		comp_window_direct_randr_get_outputs(w_direct);
+-		xcb_screen_next(&iter);
++	bool k11 = is_dream_air(ct->c->xdev);
++	uint64_t deadline = os_monotonic_get_ns() + 15 * U_TIME_1S_IN_NS;
++	for (;;) {
++		xcb_screen_iterator_t iter = xcb_setup_roots_iterator(xcb_get_setup(connection));
++		while (iter.rem > 0 && w_direct->display_count == 0) {
++			w_direct->screen = iter.data;
++			comp_window_direct_randr_get_outputs(w_direct);
++			xcb_screen_next(&iter);
++		}
++		if (w_direct->display_count || !k11 || xcb_connection_has_error(connection)) {
++			break;
++		}
++		if (os_monotonic_get_ns() >= deadline) {
++			COMP_ERROR(ct->c, "Timed out waiting for Dream Air PVR:1019 and its native RandR mode");
++			return false;
++		}
++		os_nanosleep(250 * U_TIME_1MS_IN_NS);
+ 	}
+ 
++	if (k11 && w_direct->display_count > 1) {
++		COMP_ERROR(ct->c, "Multiple Dream Air outputs match this headset");
++		return false;
++	}
+ 	if (w_direct->display_count == 0) {
+ 		COMP_ERROR(ct->c, "No non-desktop output available.");
+ 		return false;
+@@ -294,6 +309,35 @@
+ 	return display;
+ }
+ 
++// Read the base EDID block only. Xorg may report a leased/non-desktop HMD as disconnected.
++static bool
++output_has_dream_air_edid(xcb_connection_t *connection, xcb_randr_output_t output)
++{
++	xcb_intern_atom_cookie_t cookie = xcb_intern_atom(connection, 1, 4, "EDID");
++	xcb_intern_atom_reply_t *atom = xcb_intern_atom_reply(connection, cookie, NULL);
++	if (atom == NULL || atom->atom == XCB_NONE) {
++		free(atom);
++		return false;
++	}
++	xcb_randr_get_output_property_cookie_t prop =
++	    xcb_randr_get_output_property(connection, output, atom->atom, XCB_ATOM_INTEGER, 0, 32, 0, 0);
++	free(atom);
++	xcb_randr_get_output_property_reply_t *reply = xcb_randr_get_output_property_reply(connection, prop, NULL);
++	bool matches = false;
++	if (reply && reply->type == XCB_ATOM_INTEGER && reply->format == 8 &&
++	    xcb_randr_get_output_property_data_length(reply) == 128) {
++		static const uint8_t id[] = {0, 255, 255, 255, 255, 255, 255, 0, 0x42, 0xd2, 0x19, 0x10};
++		const uint8_t *data = xcb_randr_get_output_property_data(reply);
++		uint8_t checksum = 0;
++		for (int i = 0; i < 128; ++i) {
++			checksum += data[i];
++		}
++		matches = checksum == 0 && memcmp(data, id, sizeof(id)) == 0;
++	}
++	free(reply);
++	return matches;
++}
++
+ static void
+ append_randr_display(struct comp_window_direct_randr *w,
+                      xcb_randr_get_output_info_reply_t *output_reply,
+@@ -306,27 +350,33 @@
+ 	int name_len = xcb_randr_get_output_info_name_length(output_reply);
+ 
+ 	int mode_count = xcb_randr_get_output_info_modes_length(output_reply);
+-	if (mode_count == 0) {
+-		COMP_ERROR(w->base.base.c,
+-		           "%s does not have any modes "
+-		           "available. "
+-		           "Check `xrandr --prop`.",
+-		           name);
++	struct xrt_device *xdev = w->base.base.c->xdev;
++	bool k11 = is_dream_air(xdev);
++	if (k11 && !output_has_dream_air_edid(XGetXCBConnection(w->dpy), xcb_output)) {
++		return;
+ 	}
+ 
+ 	xcb_randr_mode_info_t *mode_infos = xcb_randr_get_screen_resources_modes(resources_reply);
+-
+ 	int n = xcb_randr_get_screen_resources_modes_length(resources_reply);
+-
+ 	xcb_randr_mode_info_t *mode_info = NULL;
+-	for (int i = 0; i < n; i++) {
+-		if (mode_infos[i].id == output_modes[0]) {
+-			mode_info = &mode_infos[i];
++	for (int j = 0; j < (k11 ? mode_count : 1) && !mode_info; ++j) {
++		for (int i = 0; i < n; ++i) {
++			xcb_randr_mode_info_t *mode = &mode_infos[i];
++			if (mode->id != output_modes[j]) {
++				continue;
++			}
++			if (k11) {
++				uint32_t total = (uint32_t)mode->htotal * mode->vtotal;
++				uint32_t millihz = total ? (uint64_t)mode->dot_clock * 1000 / total : 0;
++				if (!dream_air_mode_matches(xdev, mode->width, mode->height, millihz)) {
++					continue;
++				}
++			}
++			mode_info = mode;
++			break;
+ 		}
+ 	}
+-
+-	if (mode_info == NULL) {
+-		COMP_ERROR(w->base.base.c, "No mode with id %d found??", output_modes[0]);
++	if (!mode_info) {
+ 		return;
+ 	}
+ 
+@@ -387,6 +437,7 @@
+ 	if (error != NULL) {
+ 		free(non_desktop_reply);
+ 		COMP_ERROR(ct->c, "xcb_intern_atom_reply returned error %d", error->error_code);
++		free(error);
+ 		return;
+ 	}
+ 
+@@ -405,6 +456,10 @@
+ 	    xcb_randr_get_screen_resources(connection, w->screen->root);
+ 	xcb_randr_get_screen_resources_reply_t *resources_reply =
+ 	    xcb_randr_get_screen_resources_reply(connection, resources_cookie, NULL);
++	if (!resources_reply) {
++		free(non_desktop_reply);
++		return;
++	}
+ 	xcb_randr_output_t *xcb_outputs = xcb_randr_get_screen_resources_outputs(resources_reply);
+ 
+ 	int count = xcb_randr_get_screen_resources_outputs_length(resources_reply);
+@@ -420,7 +475,7 @@
+ 
+ 		// Only outputs with an available mode should be used
+ 		// (it is possible to see 'ghost' outputs with non-desktop=1).
+-		if (output_reply->num_modes == 0) {
++		if (output_reply == NULL || output_reply->num_modes == 0) {
+ 			free(output_reply);
+ 			continue;
+ 		}
+@@ -436,18 +491,22 @@
+ 			           "xcb_randr_get_output_property_reply "
+ 			           "returned error %d",
+ 			           error->error_code);
++			free(error);
++			error = NULL;
++			free(output_reply);
+ 			free(prop_reply);
+ 			continue;
+ 		}
+ 
+ 		if (prop_reply == NULL) {
+ 			COMP_ERROR(ct->c, "property reply == NULL");
+-			free(prop_reply);
++			free(output_reply);
+ 			continue;
+ 		}
+ 
+ 		if (prop_reply->type != XCB_ATOM_INTEGER || prop_reply->num_items != 1 || prop_reply->format != 32) {
+ 			COMP_ERROR(ct->c, "Invalid non-desktop reply");
++			free(output_reply);
+ 			free(prop_reply);
+ 			continue;
+ 		}
+--- a/src/xrt/compositor/main/comp_window_dream_air.h
++++ b/src/xrt/compositor/main/comp_window_dream_air.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: BSL-1.0
++#pragma once
++
++#include "xrt/xrt_device.h"
++#include <string.h>
++
++static inline bool
++is_dream_air(const struct xrt_device *xdev)
++{
++	return xdev && xdev->name == XRT_DEVICE_PIMAX && strcmp(xdev->str, "Pimax Dream Air") == 0;
++}
++
++// The K11 bridge has already been configured for the driver's native resolution and refresh.
++static inline bool
++dream_air_mode_matches(const struct xrt_device *xdev, uint32_t width, uint32_t height, uint32_t millihz)
++{
++	const struct xrt_hmd_parts *hmd = xdev->hmd;
++	if (!hmd || hmd->screens[0].w_pixels != (int)width || hmd->screens[0].h_pixels != (int)height ||
++	    hmd->screens[0].nominal_frame_interval_ns == 0) {
++		return false;
++	}
++	uint32_t desired = (uint32_t)(1000000000000ULL / hmd->screens[0].nominal_frame_interval_ns);
++	return millihz + 500 >= desired && millihz <= desired + 500;
++}

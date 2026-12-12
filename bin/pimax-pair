@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Pair a Dream Air SLAM controller over the headset radio."""
+
+import argparse
+import fcntl
+import json
+import os
+import select
+import sys
+import time
+
+from pimax_hid import open_interfaces
+
+
+SLOTS = {"left": 2, "right": 3}
+PAIR_ACK = bytes.fromhex("4c 04 04 00 01 07")
+
+
+def events(fds, slot, seconds):
+    """Read the board's control replies, controller stream, and MCU log."""
+    deadline = time.monotonic() + seconds
+    stamp = None
+    partial = b""
+    motion_header = bytes((0x53, 0x32, 8, slot, 0x43))
+    heartbeat_header = bytes((0x0f, 0x37, slot, 0x48))
+    while (remaining := deadline - time.monotonic()) > 0:
+        ready, _, _ = select.select([fds[0], fds[1], fds[3]], [], [], remaining)
+        for fd in ready:
+            try:
+                packet = os.read(fd, 65)
+            except BlockingIOError:
+                continue
+            if not packet:
+                raise OSError("headset disconnected")
+            if fd == fds[3]:
+                lines = (partial + packet.rstrip(b"\x00")).split(b"\n")
+                partial = lines.pop()[-1024:]
+                for line in lines:
+                    if b"eSpiCmdStartPair" in line:
+                        yield "pair-started"
+                    elif b"radio_pair_success_process" in line:
+                        yield "pair-success"
+                    elif b"radio_pair_cancel_or_timeout_process" in line:
+                        yield "pair-cancelled"
+            elif len(packet) == 64 and fd == fds[0] and packet[0] == 0x4c:
+                if packet.startswith(PAIR_ACK):
+                    yield "ack"
+                # The board can pack a second slot's heartbeat at byte 16.
+                for offset in (0, 16):
+                    if packet[offset + 1:offset + 5] == heartbeat_header:
+                        yield "radio-linked"
+            elif fd == fds[1] and len(packet) == 64 and packet.startswith(motion_header):
+                tick = int.from_bytes(packet[8:12], "little")
+                if stamp is not None and 0 < (tick - stamp) % (1 << 32) < (1 << 31):
+                    yield "streaming"
+                stamp = tick
+
+
+def run(fds, side, check=False, listen_seconds=5, pair_seconds=35):
+    slot = SLOTS[side]
+    result = {"side": side, "start_pair_sent": False, "acknowledged": False}
+    linked = False
+    for event in events(fds, slot, listen_seconds):
+        if event == "streaming":
+            return {**result, "status": event}
+        if event == "radio-linked":
+            linked = True
+            if not check:
+                break
+    if linked:
+        return {**result, "status": "radio-linked"}
+    if check:
+        return {**result, "status": "no-radio-evidence"}
+
+    # StartPair is a single 64-byte output report on IF0. The leading zero
+    # selects an unnumbered report in the Linux hidraw write API.
+    frame = bytes((0, 0x58, 4, 4, 0, slot)).ljust(65, b"\0")
+    if os.write(fds[0], frame) != len(frame):
+        raise OSError("incomplete StartPair write")
+    result["start_pair_sent"] = True
+    print(f"Pairing window open. Hold the {side} controller's pairing buttons "
+          "until its LED flashes blue.", file=sys.stderr, flush=True)
+    started = False
+    success = False
+    for event in events(fds, slot, pair_seconds):
+        if event in ("streaming", "radio-linked"):
+            return {**result, "status": event}
+        if event == "ack":
+            result["acknowledged"] = True
+        elif event == "pair-started":
+            started = True
+        elif event == "pair-success" and started:
+            success = True
+        elif event == "pair-cancelled" and started:
+            return {**result, "status": "cancelled-or-timed-out"}
+        if success and result["acknowledged"]:
+            return {**result, "status": "firmware-paired"}
+    return {**result, "status": "no-pairing-confirmation"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("side", choices=SLOTS)
+    parser.add_argument("--check", action="store_true",
+                        help="listen for five seconds for an existing radio link")
+    args = parser.parse_args()
+    try:
+        # Keeping IF2 open keeps Linux polling the IMU during pairing.
+        access = {1: os.O_RDONLY, 2: os.O_RDONLY, 3: os.O_RDONLY,
+                  0: os.O_RDONLY if args.check else os.O_RDWR}
+        with open_interfaces(access) as fds:
+            if not args.check:
+                fcntl.flock(fds[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = run(fds, args.side, args.check)
+    except OSError as error:
+        parser.exit(1, f"pimax-pair: {error}\n")
+    print(json.dumps(result))
+    return 0 if result["status"] in ("radio-linked", "streaming", "firmware-paired") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

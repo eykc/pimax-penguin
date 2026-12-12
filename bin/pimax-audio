@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Run an application with its playback and microphone routed to the Dream Air."""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+
+PACTL = "pactl"
+
+
+def listing(kind):
+    result = subprocess.check_output([PACTL, "-f", "json", "list", kind], timeout=4)
+    return json.loads(result) or []
+
+
+def wait_for_microphone(timeout=5):
+    deadline = time.monotonic() + timeout
+    while True:
+        names = [source["name"] for source in listing("sources")
+                 if source["name"].startswith("alsa_input.usb-Pimax_") and "_Dream_Air_" in source["name"]]
+        if len(names) == 1:
+            return names[0]
+        if names:
+            raise ValueError(f"expected one Dream Air USB microphone, found {len(names)}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Dream Air USB microphone did not appear within {timeout} seconds")
+        time.sleep(min(0.25, remaining))
+
+
+def speaker(cards, sinks):
+    ports = {(card["name"], port) for card in cards for port, info in card["ports"].items()
+             if info.get("properties", {}).get("device.product.name", "").splitlines()[:1] == ["Pimax"]}
+    return next((s for s in sinks if (s["properties"].get("device.name"), s["active_port"]) in ports), None)
+
+
+def route(client_id, microphone):
+    sink = speaker(listing("cards"), listing("sinks"))
+    endpoints = [("source-outputs", "source", s) for s in listing("sources") if s["name"] == microphone]
+    if sink:
+        endpoints.append(("sink-inputs", "sink", sink))
+    for kind, field, target in endpoints:
+        for stream in listing(kind):
+            if stream["properties"].get("pimax.session") != client_id or stream[field] == target["index"]:
+                continue
+            # Short-lived streams can disappear between the listing and move.
+            cmd = "move-sink-input" if field == "sink" else "move-source-output"
+            if subprocess.run([PACTL, cmd, str(stream["index"]), target["name"]]).returncode == 0:
+                print(f"pimax-audio: {kind} {stream['index']} -> {target['name']}", file=sys.stderr, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND [ARG ...]")
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("supply an application command")
+    microphone = wait_for_microphone()
+    tag = str(os.getpid())
+    props = os.environ.get("PULSE_PROP", "")
+    env = dict(os.environ, PULSE_SOURCE=microphone, PULSE_PROP=f"{props} pimax.session={tag}".strip())
+    # The DP sink may appear several seconds after a game opens its SDL stream.
+    with subprocess.Popen([PACTL, "subscribe"], env=dict(os.environ, LC_ALL="C"),
+                          stdout=subprocess.PIPE, text=True) as events:
+        def follow():
+            try:
+                route(tag, microphone)
+                for event in events.stdout:
+                    if "remove" not in event and any(k in event for k in ("on sink", "on source", "on card")):
+                        route(tag, microphone)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f"pimax-audio: {error}", file=sys.stderr)
+
+        worker = threading.Thread(target=follow, daemon=True)
+        worker.start()
+        try:
+            with subprocess.Popen(command, env=env) as app:
+                def stop(signum, frame):
+                    app.send_signal(signum)
+                signal.signal(signal.SIGTERM, stop)
+                rc = app.wait()
+                return rc if rc >= 0 else 128 - rc
+        finally:
+            events.terminate()
+            worker.join(timeout=5)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"pimax-audio: {error}")

@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Read Dream Air motion reports as newline-delimited JSON."""
+
+import argparse
+import json
+import os
+import selectors
+import signal
+import struct
+import sys
+import time
+from pimax_hid import open_interfaces
+
+
+def decode(report):
+    """Two uncalibrated samples in device axes, in wire order."""
+    if len(report) != 64 or report[:4] != b"\x53\x31\x08\x00":
+        return None
+
+    samples = []
+    for offset in (14, 30):
+        axes = struct.unpack_from(">6h", report, offset)
+        samples.append({
+            "accel_g": [value / 2048 for value in axes[:3]],
+            "gyro_dps": [value / 16.4 for value in axes[3:]],
+        })
+    return {"device_us": struct.unpack_from("<I", report, 4)[0], "samples": samples}
+
+
+def capture(fd, count, timeout):
+    deadline = time.monotonic() + timeout
+    received = 0
+    skipped = 0
+    with selectors.PollSelector() as poller:
+        poller.register(fd, selectors.EVENT_READ)
+        while received < count:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not poller.select(remaining):
+                raise TimeoutError(
+                    f"timed out after {received}/{count} IMU reports "
+                    f"({skipped} unrecognized reports)"
+                )
+            try:
+                # One extra byte distinguishes an oversized frame from a valid one.
+                report = os.read(fd, 65)
+            except BlockingIOError:
+                continue
+            host_ns = time.monotonic_ns()
+            if not report:
+                raise OSError("Dream Air IMU disconnected")
+            data = decode(report)
+            if data is None:
+                skipped += 1
+                continue
+            data["host_monotonic_ns"] = host_ns
+            received += 1
+            yield data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--count", type=int, default=20, help="number of reports (default 20)")
+    parser.add_argument("--timeout", type=float, default=3, metavar="SECONDS",
+                        help="total capture time limit, up to 3600 seconds (default 3)")
+    args = parser.parse_args()
+    if args.count <= 0 or not 0 < args.timeout <= 3600:
+        parser.error("count must be positive and timeout must be in (0, 3600] seconds")
+
+    # A downstream consumer such as head(1) can finish early.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        deadline = time.monotonic() + args.timeout
+        with open_interfaces({2: os.O_RDONLY}, args.timeout) as fds:
+            for report in capture(fds[2], args.count, deadline - time.monotonic()):
+                print(json.dumps(report), flush=True)
+    except PermissionError as error:
+        sys.exit(f"pimax-imu: {error}; check the active session's hidraw permissions")
+    except OSError as error:
+        sys.exit(f"pimax-imu: {error}")
+
+
+if __name__ == "__main__":
+    main()

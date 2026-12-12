@@ -1,0 +1,66 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/video.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/video.rs
+@@ -1,4 +1,6 @@
+ use super::command::CommandSession;
++use pimax_protocol::cmd::Command;
++use pimax_protocol::device::PimaxSubDevice;
+ use pimax_protocol::cmd::get_video_ctrl_info::CmdGetVideoCtrlInfo;
+ use pimax_protocol::cmd::video_ctrl::{CmdVideoCtrl, GpuType};
+ use crate::device::hmd::PimaxP3CHmdDisplay;
+@@ -24,6 +26,22 @@
+     }
+ }
+
++// The full Dream Air handles the OLED power request on its mainboard,
++// independently of the video receiver's stream and refresh controls.
++struct DreamAirPanelOn;
++
++impl Command for DreamAirPanelOn {
++    const ID: u8 = 0x29;
++
++    fn cmd_opt(&self) -> PimaxSubDevice {
++        PimaxSubDevice::Hmd
++    }
++
++    fn write_payload(&self, out: &mut Vec<u8>) {
++        out.push(1);
++    }
++}
++
+ /// Starts video and returns the refresh rate sent to the headset.
+ pub(super) fn start_video(cmd: &CommandDevice, model: PimaxP3CHmdDisplay, serial: &str) -> Result<u8, Error> {
+     cmd.query(&CmdVideoCtrl::SetWorkMode(gpu_type()))?;
+@@ -32,6 +50,10 @@
+         Err(e) => warn!("GetVideoCtrlInfo: {e}"),
+     }
+     sleep(Duration::from_secs(6));
++    if matches!(model, PimaxP3CHmdDisplay::DreamAir) {
++        cmd.send(&DreamAirPanelOn)?;
++        debug!("Requested Dream Air OLED power");
++    }
+     let rate_hz = super::refresh_hz(model);
+     cmd.query(&CmdVideoCtrl::SetRate(rate_hz))?;
+     cmd.query(&CmdVideoCtrl::Start)?;
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/log.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/log.rs
+@@ -41,7 +41,19 @@
+     fn run(&mut self) -> Result<(), Error> {
+         while !self.stop.load(Ordering::Relaxed) {
+             for (tag, stream) in &mut self.logs {
+-                stream.drain(LOG_BURST, |line| debug!("{tag}: {line}"))?;
++                stream.drain(LOG_BURST, |line| {
++                    if *tag == "panel" && line.ends_with("Panel locked off!!!") {
++                        warn!("Display bridge reports Panel locked off!!! Check headset status in Pimax Play.");
++                    } else if *tag == "panel" && (line.ends_with("[I] Panel ON") || line.ends_with("[I] Panel OFF")) {
++                        if let Some(path) = std::env::var_os("PIMAX_PANEL_READY_FILE") {
++                            let state = if line.ends_with("[I] Panel ON") { "1" } else { "0" };
++                            if let Err(e) = std::fs::write(path, state) { warn!("panel status: {e}"); }
++                        }
++                        info!("{tag}: {line}");
++                    } else {
++                        debug!("{tag}: {line}");
++                    }
++                })?;
+             }
+         }
+         Ok(())

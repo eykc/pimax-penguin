@@ -1,0 +1,42 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/tracking.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/tracking.rs
+@@ -34,2 +34,3 @@
+     pub slam_frames_started: AtomicBool,
++    pub room_offset_applied: AtomicBool,
+     /// Must be set after `slam` and before the camera thread starts.
+@@ -55,2 +56,3 @@
+             slam_frames_started: AtomicBool::new(false),
++            room_offset_applied: AtomicBool::new(false),
+             constellation: OnceLock::new(),
+--- a/src/xrt/drivers/pimax_p3c/src/device/anchor.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/anchor.rs
+@@ -216,6 +216,6 @@
+     /// Apply the offset to the head pose, in place.
+-    pub fn apply(&self, relation: &mut xrt_space_relation) {
++    pub fn apply(&self, relation: &mut xrt_space_relation) -> bool {
+         let mut st = match self.state.lock() {
+             Ok(s) => s,
+-            Err(_) => return,
++            Err(_) => return false,
+         };
+@@ -224,3 +224,5 @@
+             relation.pose = compose(&offset, &relation.pose);
+-        }
++            return true;
++        }
++        false
+     }
+--- a/src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs
+@@ -252,3 +252,4 @@
+         anchor.record(at_ns, &relation);
+-        anchor.apply(&mut relation);
++        let applied = anchor.apply(&mut relation);
++        me.tracking.room_offset_applied.store(applied, std::sync::atomic::Ordering::Relaxed);
+     }
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
+@@ -100,2 +100,3 @@
+             "live_settings": true,
++            "room_offset_applied": tracking.room_offset_applied.load(std::sync::atomic::Ordering::Relaxed),
+             "fov_percent": (crate::device::hmd::views::fov_scale() * 100.0).round(),

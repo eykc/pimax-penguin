@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Wake one Dream Air display receiver and watch for its DisplayPort EDID."""
+
+import argparse
+import fcntl
+import json
+import os
+import selectors
+import signal
+import sys
+import time
+
+from pimax_drm import pimax_connectors
+from pimax_hid import open_interfaces
+
+
+# Linux hidraw expects a zero report ID followed by the 64-byte USB payload.
+# While no video mode is active, the PC heartbeat carries a video rate of zero.
+WAKE = bytes.fromhex("00 58 06 1a 05 01 00 00").ljust(65, b"\0")
+HEARTBEAT = bytes.fromhex("00 58 04 39 00 00 00").ljust(65, b"\0")
+WAKE_ACK = bytes.fromhex("4c 04 1a 05 01 07")
+
+
+def write_report(fd, frame):
+    if os.write(fd, frame) != len(frame):
+        raise OSError("incomplete HID output report")
+
+
+def experiment(command_fd, imu_fd, seconds, observe, auxiliary=()):
+    before = sorted(observe())
+    result = {
+        "edid_before": before,
+        "edid_during": [],
+        "wake_writes": 0,
+        "heartbeat_writes": 0,
+        "wake_acknowledged": False,
+        "imu_reports": 0,
+    }
+    if before:
+        return result
+
+    # Only one copy of this utility may own the command channel at a time.
+    try:
+        fcntl.flock(command_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise OSError("another process has locked the Dream Air control interface") from None
+    start = time.monotonic()
+    end = start + seconds
+    heartbeat_at = start
+    scan_at = start + 0.5
+    retry_at = start + 0.5
+    seen = set()
+    with selectors.PollSelector() as poller:
+        poller.register(command_fd, selectors.EVENT_READ)
+        poller.register(imu_fd, selectors.EVENT_READ)
+        for fd in auxiliary:
+            poller.register(fd, selectors.EVENT_READ)
+        try:
+            write_report(command_fd, WAKE)
+            result["wake_writes"] = 1
+            while (now := time.monotonic()) < end:
+                if now >= heartbeat_at:
+                    write_report(command_fd, HEARTBEAT)
+                    result["heartbeat_writes"] += 1
+                    heartbeat_at = now + 0.213
+                if now >= retry_at:
+                    if not result["wake_acknowledged"]:
+                        write_report(command_fd, WAKE)
+                        result["wake_writes"] += 1
+                    retry_at = end  # One retry, even if the HMD never replies.
+                if now >= scan_at:
+                    seen.update(observe())
+                    scan_at = now + 0.5
+
+                next_event = min(end, heartbeat_at, scan_at, retry_at)
+                for key, _ in poller.select(max(0, next_event - time.monotonic())):
+                    try:
+                        packet = os.read(key.fd, 65)
+                    except BlockingIOError:
+                        continue
+                    if not packet:
+                        raise OSError("Dream Air disconnected")
+                    if len(packet) != 64:
+                        continue
+                    if key.fd == command_fd and packet.startswith(WAKE_ACK):
+                        result["wake_acknowledged"] = True
+                    if key.fd == imu_fd and packet.startswith(b"\x53\x31\x08\x00"):
+                        result["imu_reports"] += 1
+            seen.update(observe())
+        except OSError as error:
+            result["error"] = str(error)
+    result["edid_during"] = sorted(seen)
+    return result
+
+
+def io_timeout(signum, frame):
+    raise TimeoutError("wake experiment exceeded its I/O deadline")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds", type=int, default=8, help="observation window, 1–30 s (default 8)")
+    args = parser.parse_args()
+    if not 1 <= args.seconds <= 30:
+        parser.error("--seconds must be between 1 and 30")
+
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGALRM, io_timeout)
+    signal.alarm(args.seconds + 4)  # Allow two seconds for USB discovery and bound kernel I/O.
+    try:
+        access = {1: os.O_RDONLY, 2: os.O_RDONLY, 3: os.O_RDONLY, 0: os.O_RDWR}
+        with open_interfaces(access) as fds:
+            result = experiment(fds[0], fds[2], args.seconds, pimax_connectors,
+                                auxiliary=(fds[1], fds[3]))
+    except KeyboardInterrupt:
+        return 130
+    except OSError as error:
+        parser.exit(1, f"pimax-wake: {error}\n")
+    finally:
+        signal.alarm(0)
+    print(json.dumps(result))
+    if result["edid_before"]:
+        return 0
+    completed = result["wake_acknowledged"] and result["edid_during"] and "error" not in result
+    return 0 if completed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

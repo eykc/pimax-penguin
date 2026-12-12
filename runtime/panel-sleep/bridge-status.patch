@@ -1,0 +1,169 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/log.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/log.rs
+@@ -3,10 +3,25 @@
+
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ use std::thread::{self, JoinHandle};
+
+ const LOG_BURST: usize = 128;
+
++/// The last explicit state reported by the display bridge during this session.
++#[derive(Default)]
++pub(super) struct PanelState(AtomicU8);
++
++impl PanelState {
++    pub(super) fn on(&self) -> Option<bool> {
++        match self.0.load(Ordering::Relaxed) {
++            1 => Some(false),
++            2 => Some(true),
++            _ => None,
++        }
++    }
++}
++
+ pub(super) struct LogSession {
++    panel: Arc<PanelState>,
+     logs: Vec<(&'static str, LogStream)>,
+     stop: Arc<AtomicBool>,
+@@ -18,6 +33,7 @@
+         panel_log: Option<LogStream>,
+         stop: Arc<AtomicBool>,
++        panel: Arc<PanelState>,
+     ) -> Option<JoinHandle<()>> {
+-        let mut logs = Self::new(mcu_log, panel_log, stop)?;
++        let mut logs = Self::new(mcu_log, panel_log, stop, panel)?;
+         Some(thread::spawn(move || {
+             if let Err(e) = logs.run() {
+@@ -31,4 +47,5 @@
+         panel_log: Option<LogStream>,
+         stop: Arc<AtomicBool>,
++        panel: Arc<PanelState>,
+     ) -> Option<Self> {
+         let logs: Vec<_> = [("mcu", mcu_log), ("panel", panel_log)]
+@@ -36,16 +53,25 @@
+             .filter_map(|(name, log)| Some((name, log?)))
+             .collect();
+-        (!logs.is_empty()).then(|| Self { logs, stop })
++        (!logs.is_empty()).then(|| Self { logs, stop, panel })
+     }
+
+     fn run(&mut self) -> Result<(), Error> {
++        let (mut sony_off, mut mipi_off) = (false, false);
+         while !self.stop.load(Ordering::Relaxed) {
+             for (tag, stream) in &mut self.logs {
+                 stream.drain(LOG_BURST, |line| {
++                    if *tag == "panel" {
++                        sony_off |= line.contains("[sony_panel_power_off]");
++                        mipi_off |= line.contains("mipitx enabled: 0");
++                    }
+                     if *tag == "panel" && line.ends_with("Panel locked off!!!") {
+                         warn!("Display bridge reports Panel locked off!!! Check headset status in Pimax Play.");
+-                    } else if *tag == "panel" && (line.ends_with("[I] Panel ON") || line.ends_with("[I] Panel OFF")) {
++                    } else if *tag == "panel" && (line.ends_with("[I] Panel ON") || line.ends_with("[I] Panel OFF")
++                        || (sony_off && mipi_off)) {
++                        (sony_off, mipi_off) = (false, false);
++                        let on = line.ends_with("[I] Panel ON");
++                        self.panel.0.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+                         if let Some(path) = std::env::var_os("PIMAX_PANEL_READY_FILE") {
+-                            let state = if line.ends_with("[I] Panel ON") { "1" } else { "0" };
++                            let state = if on { "1" } else { "0" };
+                             if let Err(e) = std::fs::write(path, state) { warn!("panel status: {e}"); }
+                         }
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/bringup.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/bringup.rs
+@@ -159,4 +159,5 @@
+     controller_status_stream: Option<ControllerStatusStream>,
+     log_thread: Option<JoinHandle<()>>,
++    panel_state: Arc<super::log::PanelState>,
+     stop: Arc<AtomicBool>,
+     upscale_supported: bool,
+@@ -176,5 +177,6 @@
+
+     let stop = Arc::new(AtomicBool::new(false));
+-    let log_thread = LogSession::spawn(mcu_log, panel_log, stop.clone());
++    let panel_state = Arc::new(super::log::PanelState::default());
++    let log_thread = LogSession::spawn(mcu_log, panel_log, stop.clone(), panel_state.clone());
+
+     let calibration = calibration::load(&cmd, serial);
+@@ -219,4 +221,5 @@
+             controller_status_stream,
+             log_thread,
++            panel_state,
+             stop,
+             upscale_supported: !model.is_crystal_super(),
+@@ -264,4 +267,5 @@
+             controller_status_stream,
+             log_thread,
++            panel_state,
+             stop,
+             upscale_supported,
+@@ -274,5 +278,5 @@
+
+         let mut session =
+-            CommandSession::new(cmd, required_rate, tracking, status_file, stop.clone(), upscale_supported);
++            CommandSession::new(cmd, required_rate, tracking, status_file, stop.clone(), upscale_supported, panel_state);
+         let usb_thread = thread::spawn(move || {
+             if let Err(e) = session.run() {
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/command.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/command.rs
+@@ -27,4 +27,5 @@
+     stop: Arc<AtomicBool>,
+     panel_initialized: bool,
++    panel_state: Arc<super::log::PanelState>,
+     pub(super) sent_brightness: u8,
+ }
+@@ -38,4 +39,5 @@
+         stop: Arc<AtomicBool>,
+         upscale_supported: bool,
++        panel_state: Arc<super::log::PanelState>,
+     ) -> Self {
+         Self {
+@@ -49,6 +51,11 @@
+             stop,
+             panel_initialized: false,
++            panel_state,
+             sent_brightness: 0,
+         }
++    }
++
++    fn bridge_panel_on(&self) -> bool {
++        self.panel_state.on() == Some(true)
+     }
+
+@@ -123,5 +130,5 @@
+
+             if let Some(f) = self.status_file.as_mut() {
+-                f.tick(&self.tracking);
++                f.tick(&self.tracking, self.panel_state.on());
+             }
+             if let Some(haptic_frame) = self.tracking.pop_haptic_frame() {
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
+@@ -41,10 +41,10 @@
+
+     /// Call often; writes at most once a second.
+-    pub(super) fn tick(&mut self, tracking: &Tracking) {
++    pub(super) fn tick(&mut self, tracking: &Tracking, panel_on: Option<bool>) {
+         if self.last_write.is_some_and(|t| t.elapsed() < WRITE_INTERVAL) {
+             return;
+         }
+         self.last_write = Some(Instant::now());
+-        if let Err(e) = self.write(&self.snapshot(tracking)) {
++        if let Err(e) = self.write(&self.snapshot(tracking, panel_on)) {
+             if !self.warned {
+                 warn!("could not write the status file in {}: {e}", self.dir.display());
+@@ -61,5 +61,5 @@
+     }
+
+-    fn snapshot(&self, tracking: &Tracking) -> Value {
++    fn snapshot(&self, tracking: &Tracking, panel_on: Option<bool>) -> Value {
+         let now = now_ns();
+         let (gaze, eyes) = tracking.eye.get().map(|eye| eye.diagnostics()).unwrap_or_default();
+@@ -84,4 +84,5 @@
+             "device_check": self.info.device_check,
+             "refresh_hz": self.refresh_hz,
++            "panel_on": panel_on,
+             "ipd_mm": ipd_mm,
+             "auto_ipd": {

@@ -1,0 +1,398 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/eye.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/eye.rs
+@@ -27,6 +27,7 @@
+ ];
+ /// A sample older than this is reported as "no gaze".
+ const STALE: Duration = Duration::from_millis(250);
++const STREAM_TTL: Duration = Duration::from_millis(60);
+ 
+ /// Saccade-preserving jitter deadzone + exponential low-pass filter run inside the monotonic 120 Hz USB reader.
+ /// Defaults match Pimax Play's `pi_server` config (`enable_eye_tracking_low_pass_filter = 1`,
+@@ -133,6 +134,8 @@
+ pub struct EyeTracker {
+     latest: Mutex<Option<Gaze>>,
+     latest_origins: Mutex<Option<EyeOrigins>>,
++    per_eye: Mutex<Option<(u8, Instant)>>,
++    receiving: AtomicBool,
+     want: AtomicBool,
+     touched: Mutex<Option<Instant>>,
+     stop: AtomicBool,
+@@ -140,10 +143,17 @@
+ }
+ 
+ impl EyeTracker {
+-    pub fn start() -> Arc<Self> {
++    pub fn start(serial: &str) -> Arc<Self> {
++        let file = crate::config::per_headset_file("calibration", serial, "gaze");
++        let saved = file.and_then(|path| crate::config::read(path).ok())
++            .and_then(|line| coefficients(&line));
++        *SAVED_CALIBRATION.lock().unwrap() = saved;
++        *CALIBRATION_CACHE.lock().unwrap() = None;
+         let me = Arc::new(Self {
+             latest: Mutex::new(None),
+             latest_origins: Mutex::new(None),
++            per_eye: Mutex::new(None),
++            receiving: AtomicBool::new(false),
+             want: AtomicBool::new(false),
+             touched: Mutex::new(None),
+             stop: AtomicBool::new(false),
+@@ -171,6 +181,22 @@
+ 
+     fn wanted(&self) -> bool {
+         self.want.load(Ordering::Relaxed) || self.touched.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(2))
++    }
++
++    pub fn status(&self) -> &'static str {
++        if !self.wanted() { return "idle"; }
++        if !self.receiving.load(Ordering::Relaxed) { return "waiting for EyeChip"; }
++        if self.gaze().is_some() { "gaze detected" } else { "receiving; no gaze" }
++    }
++
++    pub fn diagnostics(&self) -> (Option<[f32; 2]>, Option<u8>) {
++        let degrees = self.gaze().map(|g| {
++            let [x, y, z] = calibrated_gaze_dir(&g);
++            [x.atan2(-z).to_degrees(), y.atan2(x.hypot(z)).to_degrees()]
++        });
++        let detected = self.per_eye.lock().unwrap()
++            .filter(|(_, at)| at.elapsed() < STALE).map(|(eyes, _)| eyes);
++        (degrees, detected)
+     }
+ 
+     pub fn gaze(&self) -> Option<Gaze> {
+@@ -202,19 +228,21 @@
+                 continue;
+             }
+             match open_chip(&ctx) {
+-                Some((h, pid)) => {
++                Ok((h, pid)) => {
+                     warned = false;
+                     info!("eye tracking: opened EyeChip {VID:04x}:{pid:04x}");
+                     if let Err(e) = self.stream(&h) {
+                         warn!("eye tracking: stream ended: {e}");
+                     }
++                    self.receiving.store(false, Ordering::Relaxed);
++                    *self.per_eye.lock().unwrap() = None;
++                    *self.latest.lock().unwrap() = None;
++                    *self.latest_origins.lock().unwrap() = None;
+                     let _ = h.release_interface(0);
+                 }
+-                None => {
++                Err(error) => {
+                     if !warned {
+-                        warn!(
+-                            "eye tracking: Tobii EyeChip ({VID:04x}:0220 / {VID:04x}:0561) not found or not accessible (udev rule?), retrying"
+-                        );
++                        warn!("eye tracking: cannot open or claim Tobii EyeChip: {error}; retrying");
+                         warned = true;
+                     }
+                 }
+@@ -243,7 +271,7 @@
+         let mut gaze_filter = GazeFilter::from_env();
+         let mut last_ok = Instant::now();
+         let mut combined: Option<([f32; 3], Instant)> = None;
+-        let mut eyes: [Option<[f32; 3]>; 2] = [None, None];
++        let mut eye_mean: Option<([f32; 3], Instant)> = None;
+         // Once-per-5-s statistics: messages per stream, how many gave a usable gaze, last combined state.
+         let (mut n_gaze, mut n_eyes, mut ok_gaze, mut ok_eyes, mut n_out) = (0u32, 0u32, 0u32, 0u32, 0u32);
+         let mut last_state: Option<u32> = None;
+@@ -276,7 +304,11 @@
+             }
+             match next_message(h, &mut pending, Duration::from_millis(200)) {
+                 Ok(Some(m)) if m.magic == 0x53 => {
++                    if m.op != STREAM_GAZE as u32 && m.op != STREAM_EYES as u32 {
++                        continue;
++                    }
+                     last_ok = Instant::now();
++                    self.receiving.store(true, Ordering::Relaxed);
+                     let cols = parse_cols(&m.payload);
+                     if m.op == STREAM_GAZE as u32 {
+                         n_gaze += 1;
+@@ -284,12 +316,14 @@
+                             Some(Val::U2(s)) => Some(*s),
+                             _ => None,
+                         });
+-                        combined = combined_gaze(&cols).map(|d| (d, Instant::now()));
++                        combined = combined_gaze(&cols).map(|d| (d, last_ok));
+                         ok_gaze += combined.is_some() as u32;
+                     } else if m.op == STREAM_EYES as u32 {
+                         n_eyes += 1;
+-                        eyes = eyes_gaze(&cols);
+-                        ok_eyes += eyes.iter().any(|e| e.is_some()) as u32;
++                        let eyes = eyes_gaze(&cols);
++                        *self.per_eye.lock().unwrap() = Some((eyes.iter().flatten().count() as u8, last_ok));
++                        eye_mean = mean_dir(&eyes).map(|d| (d, last_ok));
++                        ok_eyes += eye_mean.is_some() as u32;
+                         last_origins = eyes_origins(&cols);
+                         if let ([Some(l), Some(r)], _) = last_origins {
+                             let dx = l[0] - r[0];
+@@ -304,10 +338,9 @@
+                         }
+                     }
+                     // Prefer the combined gaze; else the mean of whichever eyes the chip tracks right now.
+-                    let dir = combined.filter(|(_, t)| t.elapsed() < Duration::from_millis(60)).map(|(d, _)| d).or_else(|| mean_dir(&eyes));
+-                    n_out += dir.is_some() as u32;
+-                    let now = Instant::now();
+-                    let next_gaze = dir.map(|dir| Gaze { dir: gaze_filter.update(dir, now), at: now });
++                    let selected = fresh_sample(combined, eye_mean, last_ok);
++                    n_out += selected.is_some() as u32;
++                    let next_gaze = selected.map(|(dir, at)| Gaze { dir: gaze_filter.update(dir, at), at });
+                     publish_live_gaze(next_gaze.as_ref());
+                     *self.latest.lock().unwrap() = next_gaze;
+                 }
+@@ -328,34 +361,30 @@
+     }
+ }
+ 
+-fn open_chip(ctx: &Context) -> Option<(DeviceHandle<Context>, u16)> {
+-    for &pid in PIDS {
+-        if let Some(h) = ctx.open_device_with_vid_pid(VID, pid) {
+-            let _ = h.set_auto_detach_kernel_driver(true);
+-            if h.claim_interface(0).is_ok() {
+-                return Some((h, pid));
+-            }
+-        }
+-    }
+-    let list = ctx.devices().ok()?;
+-    for dev in list.iter() {
++fn open_chip(ctx: &Context) -> rusb::Result<(DeviceHandle<Context>, u16)> {
++    let mut last_error = rusb::Error::NoDevice;
++    for dev in ctx.devices()?.iter() {
+         let Ok(desc) = dev.device_descriptor() else { continue };
+-        if desc.vendor_id() != VID {
++        if desc.vendor_id() != VID { continue; }
++        let known = PIDS.contains(&desc.product_id());
++        let h = match dev.open() {
++            Ok(h) => h,
++            Err(error) => {
++                if known { last_error = error; }
++                continue;
++            }
++        };
++        if !known && !h.read_product_string_ascii(&desc)
++            .is_ok_and(|s| s.to_ascii_lowercase().contains("eyechip")) {
+             continue;
+         }
+-        let Ok(h) = dev.open() else { continue };
+-        let is_eyechip = h
+-            .read_product_string_ascii(&desc)
+-            .is_ok_and(|s| s.to_ascii_lowercase().contains("eyechip"));
+-        if !is_eyechip {
+-            continue;
+-        }
+         let _ = h.set_auto_detach_kernel_driver(true);
+-        if h.claim_interface(0).is_ok() {
+-            return Some((h, desc.product_id()));
+-        }
+-    }
+-    None
++        match h.claim_interface(0) {
++            Ok(()) => return Ok((h, desc.product_id())),
++            Err(error) => last_error = error,
++        }
++    }
++    Err(last_error)
+ }
+ 
+ fn stream_payload(sid: u16) -> [u8; 20] {
+@@ -502,6 +531,15 @@
+     ([one(2, 3), one(8, 9)], c29)
+ }
+ 
++fn fresh_sample(
++    combined: Option<([f32; 3], Instant)>,
++    per_eye: Option<([f32; 3], Instant)>,
++    now: Instant,
++) -> Option<([f32; 3], Instant)> {
++    [combined, per_eye].into_iter().flatten()
++        .find(|(_, at)| now.saturating_duration_since(*at) < STREAM_TTL)
++}
++
+ fn mean_dir(eyes: &[Option<[f32; 3]>; 2]) -> Option<[f32; 3]> {
+     let mut sum = [0.0f32; 3];
+     let mut n = 0;
+@@ -515,7 +553,7 @@
+         return None;
+     }
+     let len = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+-    Some([sum[0] / len, sum[1] / len, sum[2] / len])
++    (len > 1e-6).then(|| [sum[0] / len, sum[1] / len, sum[2] / len])
+ }
+ 
+ enum Val {
+@@ -573,7 +611,7 @@
+     });
+     me.base.name = xrt_device_name::XRT_DEVICE_EYE_GAZE_INTERACTION;
+     me.base.device_type = xrt_device_type::XRT_DEVICE_TYPE_EYE_TRACKER;
+-    set_str(&mut me.base.str_, "Pimax EyeChip (Tobii VR4)");
++    set_str(&mut me.base.str_, "Pimax Tobii EyeChip");
+     set_str(&mut me.base.serial, "pimax-eye");
+     me.base.inputs = me.inputs.as_mut_ptr();
+     me.base.input_count = 1;
+@@ -582,6 +620,7 @@
+     me.base.tracking_origin = origin;
+     me.base.supported.eye_gaze = true;
+     me.base.supported.orientation_tracking = true;
++    me.base.supported.position_tracking = me.tracking.slam.get().is_some();
+     unsafe { u_device_populate_function_pointers(&mut me.base, Some(eye_get_tracked_pose), Some(eye_destroy)) };
+     me.base.begin_feature = Some(eye_begin_feature);
+     me.base.end_feature = Some(eye_end_feature);
+@@ -604,14 +643,19 @@
+         linear_velocity: xrt_vec3::default(),
+         angular_velocity: xrt_vec3::default(),
+     };
+-    if let Some(g) = me.eye.gaze() {
+-        // Gaze is relative to the head, so compose it onto the head pose (SLAM when up, else identity).
+-        let head = me.tracking.slam_pose(at_ns).map(|r| r.pose).unwrap_or_default();
+-        relation.pose = pose_transform(&head, &gaze_pose(&g));
+-        relation.relation_flags = xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_VALID_BIT
+-            | xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
+-        if let Some(anchor) = &me.anchor {
+-            anchor.apply(&mut relation);
++    if let (Some(g), Some(head)) = (me.eye.gaze(), me.tracking.slam_pose(at_ns)) {
++        // The binocular ray starts at the tracked head centre. EXT_eye_gaze_interaction
++        // requires the two tracked bits together, including when tracking is lost.
++        let tracked = xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_VALID_BIT
++            | xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_VALID_BIT
++            | xrt_space_relation_flags::XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT
++            | xrt_space_relation_flags::XRT_SPACE_RELATION_POSITION_TRACKED_BIT;
++        if head.relation_flags & tracked == tracked {
++            relation.pose = pose_transform(&head.pose, &gaze_pose(&g));
++            relation.relation_flags = tracked;
++            if let Some(anchor) = &me.anchor {
++                anchor.apply(&mut relation);
++            }
+         }
+     }
+     unsafe { *out = relation };
+@@ -624,25 +668,28 @@
+ /// `yaw = ay*m_yaw + by*m_pitch + cy`, `pitch = ap*m_yaw + bp*m_pitch + cp` (yaw + right, pitch + up, head frame).
+ /// Fitted by `tools/xrgaze/xrcalib` + `tools/xrgaze/fit_calib.py`. Unset or malformed: no correction.
+ /// Live option (see `crate::live`): re-parsed when Envision changes it.
++static SAVED_CALIBRATION: Mutex<Option<[f32; 6]>> = Mutex::new(None);
++static CALIBRATION_CACHE: Mutex<Option<(u64, Option<[f32; 6]>)>> = Mutex::new(None);
++
++fn coefficients(s: &str) -> Option<[f32; 6]> {
++    let mut parts = s.trim().split(',');
++    let mut values = [0.0; 6];
++    for value in &mut values {
++        *value = parts.next()?.trim().parse::<f32>().ok().filter(|x| x.is_finite())?;
++    }
++    parts.next().is_none().then_some(values)
++}
++
+ pub fn calib_coeffs() -> Option<[f32; 6]> {
+-    static C: std::sync::Mutex<Option<(u64, Option<[f32; 6]>)>> = std::sync::Mutex::new(None);
+     let generation = crate::live::generation();
+-    let mut cache = C.lock().unwrap();
++    let mut cache = CALIBRATION_CACHE.lock().unwrap();
+     if let Some((g, c)) = *cache {
+-        if g == generation {
+-            return c;
+-        }
+-    }
+-    let parsed = crate::live::get_str("PIMAX_EYE_CALIB").and_then(|s| {
+-        let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+-        match <[f32; 6]>::try_from(v) {
+-            Ok(c) => Some(c),
+-            Err(_) => {
+-                warn!("PIMAX_EYE_CALIB={s}: need 6 comma-separated numbers; no correction");
+-                None
+-            }
+-        }
+-    });
++        if g == generation { return c; }
++    }
++    let parsed = match crate::live::get_str("PIMAX_EYE_CALIB") {
++        Some(line) => coefficients(&line),
++        None => *SAVED_CALIBRATION.lock().unwrap(),
++    };
+     if cache.is_none_or(|(_, old)| old != parsed) {
+         info!("eye calibration: {parsed:?}");
+     }
+@@ -650,8 +697,8 @@
+     parsed
+ }
+ 
+-fn calibrate(d: [f32; 3]) -> [f32; 3] {
+-    let Some(c) = calib_coeffs() else { return d };
++fn calibrate(d: [f32; 3], coefficients: Option<[f32; 6]>) -> [f32; 3] {
++    let Some(c) = coefficients else { return d };
+     let my = d[0].atan2(-d[2]).to_degrees();
+     let mp = d[1].atan2(d[0].hypot(d[2])).to_degrees();
+     let y = (c[0] * my + c[1] * mp + c[2]).to_radians();
+@@ -663,7 +710,7 @@
+     let flip = crate::live::get_str("PIMAX_EYE_FLIP").unwrap_or_default();
+     let sx = if flip.contains('x') { -1.0 } else { 1.0 };
+     let sy = if flip.contains('y') { -1.0 } else { 1.0 };
+-    calibrate([g.dir[0] * sx, g.dir[1] * sy, -g.dir[2]])
++    calibrate([g.dir[0] * sx, g.dir[1] * sy, -g.dir[2]], calib_coeffs())
+ }
+ 
+ #[cfg(not(test))]
+@@ -729,6 +776,34 @@
+     }
+ 
+     #[test]
++    fn personal_fit_corrects_the_reported_openxr_direction() {
++        let yaw = 10.0f32.to_radians();
++        let pitch = -5.0f32.to_radians();
++        let raw = [yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()];
++        assert_eq!(calibrate(raw, None), raw);
++        let d = calibrate(raw, Some([1.0, 0.0, -10.0, 0.0, 1.0, 5.0]));
++        assert!(d[0].abs() < 1e-6 && d[1].abs() < 1e-6 && (d[2] + 1.0).abs() < 1e-6);
++    }
++
++    #[test]
++    fn no_old_eye_can_extend_a_fixation() {
++        let t = Instant::now();
++        let good = (unit(0.12, 0.04), t);
++        let later = t + STREAM_TTL;
++        assert_eq!(fresh_sample(Some(good), Some(good), later), None);
++        assert_eq!(fresh_sample(Some(good), Some((good.0, later)), later), Some((good.0, later)));
++        assert_eq!(mean_dir(&[Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0])]), None);
++    }
++
++    #[test]
++    fn eye_coefficients_require_six_finite_values() {
++        assert_eq!(coefficients("1, 0, 3, 0, 1,-2"), Some([1., 0., 3., 0., 1., -2.]));
++        for invalid in ["1,0,0,nan,1,0", "1,bad,0,0,1,0,0", "1,0,0"] {
++            assert_eq!(coefficients(invalid), None);
++        }
++    }
++
++    #[test]
+     fn gaze_filter_deadzone_lowpass_saccade_and_gap() {
+         let t0 = Instant::now();
+         let mut f = GazeFilter::new(true, 0.35, 0.005);
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
+@@ -62,6 +62,7 @@
+ 
+     fn snapshot(&self, tracking: &Tracking) -> Value {
+         let now = now_ns();
++        let (gaze, eyes) = tracking.eye.get().map(|eye| eye.diagnostics()).unwrap_or_default();
+         let controller = |hand: Hand| {
+             let connected = tracking.controller_status[hand as usize]
+                 .lock()
+@@ -91,6 +92,10 @@
+             },
+             "eye_tracking": {
+                 "enabled": option_bool("PIMAX_EYE_TRACKING", true),
++                "state": tracking.eye.get().map(|eye| eye.status()),
++                "yaw_deg": gaze.map(|a| a[0]),
++                "pitch_deg": gaze.map(|a| a[1]),
++                "eyes_detected": eyes,
+                 "calibrated": crate::device::eye::calib_coeffs().is_some(),
+                 // The correction actually applied (parsed PIMAX_EYE_CALIB); a recalibration is fitted on top of it.
+                 "calib": crate::device::eye::calib_coeffs(),
+--- a/src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/hmd/mod.rs
+@@ -152,7 +152,7 @@
+     let tracking_origin = me.base.tracking_origin;
+     let mut others = controllers;
+     if option_bool("PIMAX_EYE_TRACKING", true) {
+-        let eye = crate::device::eye::EyeTracker::start();
++        let eye = crate::device::eye::EyeTracker::start(&identity.serial);
+         let _ = tracking.eye.set(eye.clone());
+         others.push(crate::device::eye::create_device(
+             tracking_origin,
