@@ -12,7 +12,9 @@ headset's. The speakers use DisplayPort and the microphone uses USB.
 When the session starts the headset becomes the default output, so the
 desktop volume keys and the headset's volume buttons both change it. To
 listen on other headphones, choose them in the desktop's sound settings;
-the choice holds for the rest of the session. A graphics card that also
+the choice holds for the rest of the session. `pimax-run --audio bt`
+starts on connected Bluetooth headphones instead, and on the headset
+when none are connected. A graphics card that also
 feeds a monitor's speakers lends its audio to the headset for the
 session. The earlier settings return when the app exits.
 

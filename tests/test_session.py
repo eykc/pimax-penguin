@@ -48,6 +48,12 @@ class SessionTest(unittest.TestCase):
                 self.assertIn(f"--property=RuntimeMaxSec={seconds - 2}s", cmd)
                 self.assertIn("--property=TimeoutStopSec=2s", cmd)
 
+    def test_options_in_either_order_reach_the_session_and_the_audio_helper(self):
+        for options in (["--audio", "bt", "--seconds", "50"], ["--seconds", "50", "--audio", "bt"]):
+            cmd = subprocess.check_output([self.generic, *options, "true"], env=self.env, text=True).splitlines()
+            self.assertIn("--property=RuntimeMaxSec=48s", cmd)
+            self.assertEqual(cmd[-4:], [str(ROOT / "bin/pimax-audio"), "--output", "bt", "true"])
+
     def test_generic_launcher_keeps_the_editor_and_native_apps_until_exit(self):
         for app, flags in [
             (["ue", "."], ["-openxrpiekeepinstance"]),

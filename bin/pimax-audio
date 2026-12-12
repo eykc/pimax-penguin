@@ -48,25 +48,32 @@ def default_sink():
     return subprocess.run([PACTL, "get-default-sink"], capture_output=True, text=True).stdout.strip()
 
 
-def claim_speaker(claim):
-    """Give the headset an output and make it the default. True once it is; `claim` notes what changed."""
-    cards = listing("cards")
-    # A card plays one profile at a time. A monitor on the same GPU keeps it off the headset.
-    for card in cards:
-        for port in card["ports"].values():
-            profiles = port.get("profiles", [])
-            stereo = next((name for name in profiles if "stereo" in name), None)
-            if is_headset(port) and stereo and card["active_profile"] not in profiles:
-                if subprocess.run([PACTL, "set-card-profile", card["name"], stereo]).returncode == 0:
-                    claim.setdefault("profile", [card["name"], card["active_profile"]])
-    sink = speaker(cards, listing("sinks"))
+def claim_speaker(claim, bluetooth=False):
+    """Choose where the app plays and make it the default output. Returns that sink once it exists.
+
+    That is the headset, or with `bluetooth` the first connected Bluetooth output if there is one.
+    `claim` notes what changed.
+    """
+    sinks = listing("sinks")
+    sink = bluetooth and next((s for s in sinks if s["name"].startswith("bluez_output.")), None)
     if not sink:
-        return False
+        cards = listing("cards")
+        # A card plays one profile at a time. A monitor on the same GPU keeps it off the headset.
+        for card in cards:
+            for port in card["ports"].values():
+                profiles = port.get("profiles", [])
+                stereo = next((name for name in profiles if "stereo" in name), None)
+                if is_headset(port) and stereo and card["active_profile"] not in profiles:
+                    if subprocess.run([PACTL, "set-card-profile", card["name"], stereo]).returncode == 0:
+                        claim.setdefault("profile", [card["name"], card["active_profile"]])
+        sink = speaker(cards, sinks)
+    if not sink:
+        return None
     # Desktop volume keys and the headset's own buttons change the default output.
     default = default_sink()
     if default != sink["name"] and subprocess.run([PACTL, "set-default-sink", sink["name"]]).returncode == 0:
         claim["default"] = [sink["name"], default]
-    return True
+    return sink
 
 
 def release_speaker(claim):
@@ -78,8 +85,7 @@ def release_speaker(claim):
         subprocess.run([PACTL, "set-card-profile", *claim["profile"]])
 
 
-def route(client_id, microphone):
-    sink = speaker(listing("cards"), listing("sinks"))
+def route(client_id, microphone, sink):
     endpoints = [("source-outputs", "source", s) for s in listing("sources") if s["name"] == microphone]
     if sink:
         endpoints.append(("sink-inputs", "sink", sink))
@@ -95,6 +101,8 @@ def route(client_id, microphone):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", choices=["headset", "bt"], default="headset",
+                        help="where the app plays: bt is connected Bluetooth headphones, or the headset without any")
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND [ARG ...]")
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -113,9 +121,9 @@ def main():
                 changes = (event for event in events.stdout if "remove" not in event
                            and any(k in event for k in ("on sink", "on source", "on card")))
                 for _ in itertools.chain([None], changes):
-                    claimed = claim_speaker(claim)
-                    route(tag, microphone)
-                    if claimed:
+                    sink = claim_speaker(claim, args.output == "bt")
+                    route(tag, microphone, sink)
+                    if sink:
                         break  # From here on, the output the user picks on the desktop holds.
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"pimax-audio: {error}", file=sys.stderr)

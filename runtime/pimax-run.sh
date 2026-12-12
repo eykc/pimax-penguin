@@ -1,18 +1,23 @@
 #!@bash@
 set -eu
 
-usage='Usage: pimax-run [--seconds N] COMMAND [ARG ...]'
+usage='Usage: pimax-run [--seconds N] [--audio bt] COMMAND [ARG ...]'
 limit=(--until-exit)
-case ${1:-} in
-    -h|--help)
-        echo "$usage"
-        echo 'Run until quit. Use --seconds 45 for unattended tests.'
-        exit 0 ;;
-    --seconds)
-        if [[ $# -lt 3 ]]; then echo "$usage" >&2; exit 2; fi
-        limit=(--seconds "$2")
-        shift 2 ;;
-esac
+audio=()
+while [[ ${1:-} == -* ]]; do
+    case $1 in
+        -h|--help)
+            echo "$usage"
+            echo 'Run until quit. Use --seconds 45 for unattended tests.'
+            echo 'Sound plays in the headset. --audio bt uses connected Bluetooth headphones.'
+            exit 0 ;;
+        --seconds|--audio)
+            if [[ $# -lt 3 ]]; then echo "$usage" >&2; exit 2; fi
+            if [[ $1 == --seconds ]]; then limit=(--seconds "$2"); else audio=(--output "$2"); fi
+            shift 2 ;;
+        *) break ;;
+    esac
+done
 if [[ ${1:-} == -- ]]; then shift; fi
 if [[ $# == 0 ]]; then echo "$usage" >&2; exit 2; fi
 
@@ -54,4 +59,4 @@ case "$1" in
 esac
 openxr=$(dirname "$(readlink -f "$0")")/pimax-openxr
 exec @tools@/bin/pimax-session "${limit[@]}" -- \
-    "${display[@]}" "$openxr" -- @tools@/bin/pimax-audio "$@"
+    "${display[@]}" "$openxr" -- @tools@/bin/pimax-audio "${audio[@]}" "$@"
