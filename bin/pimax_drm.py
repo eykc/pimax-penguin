@@ -63,8 +63,10 @@ GPU_DRIVERS = {"amdgpu": "amd", "radeon": "amd", "nvidia": "nvidia", "nouveau": 
 PCI_VENDORS = {"0x1002": "amd", "0x10de": "nvidia"}
 
 
-def detect_gpu(directory=DRM):
-    connectors = [row for row in drm_inventory(directory) if row["edid_id"] == PIMAX_DISPLAY]
+def detect_gpu(directory=DRM, woken=()):
+    """Name the GPU wired to the headset. `woken` lists connectors that showed it during a wake."""
+    connectors = [row for row in drm_inventory(directory)
+                  if row["edid_id"] == PIMAX_DISPLAY or row["connector"] in woken]
     if connectors:
         drivers = {GPU_DRIVERS.get(row["driver"]) for row in connectors}
         if len(drivers) == 1 and None not in drivers:

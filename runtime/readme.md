@@ -20,7 +20,7 @@ request a live frame buffer explicitly.
 
 Room setup launches its passthrough viewer explicitly. The in-process launcher disables the driver's automatic double-tap viewer because that child opens a second headset runtime. `PIMAX_DOUBLE_TAP_PASSTHROUGH=1` explicitly enables the upstream gesture.
 
-The launcher gets the GPU vendor from the connector with the Pimax EDID. Before the headset advertises its EDID, it can select the host's sole PCI graphics vendor. On a mixed-GPU machine with ambiguous routing, specify the GPU wired to the DisplayPort cable.
+The launcher gets the GPU vendor from the connector with the Pimax EDID. Before the headset advertises its EDID, it can select the host's sole PCI graphics vendor. On a host with two graphics vendors it wakes the headset for a few seconds to see which card the cable is on. Specify the GPU to skip detection.
 
 ```sh
 pimax-openxr --gpu amd hello_xr -g Vulkan2

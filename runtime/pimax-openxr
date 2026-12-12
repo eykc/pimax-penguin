@@ -2,15 +2,29 @@
 """Run an OpenXR application with the Dream Air runtime and tracker."""
 
 import argparse
+import json
 import os
+import subprocess
 
 from pimax_drm import detect_gpu
+
+
+WAKE = "@wake@"
+
+
+def headset_gpu():
+    try:
+        return detect_gpu()
+    except ValueError:
+        # An idle headset shows no display, and a host with two GPU vendors gives no other clue.
+        wake = subprocess.run([WAKE, "--seconds", "4"], stdout=subprocess.PIPE, timeout=9)
+        return detect_gpu(woken=json.loads(wake.stdout or b"{}").get("edid_during", ()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", choices=["amd", "nvidia"],
-                        help="display connection (default: PIMAX_GPU, then DRM detection)")
+                        help="display connection (default: PIMAX_GPU, then detection)")
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND [ARG ...]")
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -18,8 +32,8 @@ def main():
         parser.error("an OpenXR application command is required")
 
     try:
-        gpu = args.gpu or os.environ.get("PIMAX_GPU") or detect_gpu()
-    except (OSError, ValueError) as exc:
+        gpu = args.gpu or os.environ.get("PIMAX_GPU") or headset_gpu()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"pimax-openxr: {exc}\n")
     if gpu not in {"amd", "nvidia"}:
         parser.error("PIMAX_GPU must be amd or nvidia")
