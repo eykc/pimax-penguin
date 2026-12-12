@@ -1,0 +1,43 @@
+Monado joined its compositor thread without a time limit when the app
+destroyed its OpenXR instance. On NVIDIA that thread can sit in
+vkQueueWaitIdle forever, so quitting an app hung. Give it two seconds.
+
+--- a/src/xrt/compositor/multi/comp_multi_system.c
++++ b/src/xrt/compositor/multi/comp_multi_system.c
+@@ -19,6 +19,7 @@
+ #include "os/os_threading.h"
+ 
+ #include "util/u_var.h"
++#include "util/u_logging.h"
+ #include "util/u_misc.h"
+ #include "util/u_time.h"
+ #include "util/u_wait.h"
+@@ -31,6 +32,7 @@
+ #include "multi/comp_multi_interface.h"
+ 
+ #include <math.h>
++#include <time.h>
+ #include <stdio.h>
+ #include <assert.h>
+ #include <stdarg.h>
+@@ -807,7 +809,19 @@
+ {
+ 	struct multi_system_compositor *msc = multi_system_compositor(xsc);
+ 
+-	// Destroy the render thread first, destroy also stops the thread.
++	// Ask the render thread to stop and give it two seconds. On NVIDIA it can sit
++	// in vkQueueWaitIdle, which has no time limit, and the app's exit hung on it.
++	// The stuck thread holds the queue lock, so leave the compositor to process exit.
++	struct timespec deadline;
++	os_thread_helper_signal_stop(&msc->oth);
++	clock_gettime(CLOCK_REALTIME, &deadline);
++	deadline.tv_sec += 2;
++	if (pthread_timedjoin_np(msc->oth.thread, NULL, &deadline) != 0) {
++		U_LOG_E("The compositor thread did not stop. Leaving it in place.");
++		return;
++	}
++
++	// The thread has stopped; this now only frees its lock.
+ 	os_thread_helper_destroy(&msc->oth);
+ 
+ 	u_paf_destroy(&msc->upaf);

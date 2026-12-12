@@ -64,6 +64,7 @@ let
       ./panel-sleep/bridge-status.patch
       ./room/status.patch
       ./room/private-runtime.patch
+      ./bounded-shutdown.patch
     ];
     env = (prev.env or { }) // {
       PIMAX_CONFIG_DATA = "${displayConfigs}";
