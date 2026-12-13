@@ -59,4 +59,4 @@ case "$1" in
 esac
 openxr=$(dirname "$(readlink -f "$0")")/pimax-openxr
 exec @tools@/bin/pimax-session "${limit[@]}" -- \
-    "${display[@]}" "$openxr" -- @tools@/bin/pimax-audio "${audio[@]}" "$@"
+    "${display[@]}" "$openxr" --service -- @tools@/bin/pimax-audio "${audio[@]}" "$@"

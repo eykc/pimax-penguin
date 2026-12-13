@@ -3,14 +3,50 @@
 
 import argparse
 import os
+from pathlib import Path
+import signal
+import subprocess
+import time
 
 from pimax_drm import detect_gpu
+
+
+SERVICE = "@service@"
+
+
+def serve(command):
+    """Run the command as a client of a runtime in a process of its own. Returns the command's exit code."""
+    socket = Path(os.environ["XDG_RUNTIME_DIR"]) / "monado_comp_ipc"
+    # A runtime that crashed left its socket behind. The app must wait for the new one.
+    socket.unlink(missing_ok=True)
+    # Its own process group: Ctrl+C reaches the app, which closes before its runtime does.
+    # The runtime would also stop when its input closes, so it is told not to watch it.
+    service = subprocess.Popen([SERVICE], env=dict(os.environ, XRT_NO_STDIN="1"),
+                               stdin=subprocess.DEVNULL, process_group=0)
+    try:
+        deadline = time.monotonic() + 30
+        while not socket.is_socket():
+            if service.poll() is not None or time.monotonic() > deadline:
+                raise OSError("the headset runtime did not start")
+            time.sleep(0.1)
+        with subprocess.Popen(command) as app:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            code = app.wait()
+        return code if code >= 0 else 128 - code
+    finally:
+        service.terminate()
+        try:
+            service.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            service.kill()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", choices=["amd", "nvidia"],
                         help="display connection (default: PIMAX_GPU, then DRM detection)")
+    parser.add_argument("--service", action="store_true",
+                        help="run the runtime in a process of its own, for an app that opens a desktop window")
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND [ARG ...]")
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -27,9 +63,11 @@ def main():
         os.environ.setdefault("XRT_COMPOSITOR_FORCE_RANDR", "1")
     # An automatic passthrough child would start a second in-process headset driver.
     os.environ.setdefault("PIMAX_DOUBLE_TAP_PASSTHROUGH", "0")
-    os.environ.update(PIMAX_GPU=gpu, XR_RUNTIME_JSON="@manifest@",
-                      VIT_SYSTEM_LIBRARY_PATH="@tracker@")
+    os.environ.update(PIMAX_GPU=gpu, VIT_SYSTEM_LIBRARY_PATH="@tracker@",
+                      XR_RUNTIME_JSON="@serviceManifest@" if args.service else "@manifest@")
     try:
+        if args.service:
+            parser.exit(serve(command))
         os.execvp(command[0], command)
     except FileNotFoundError as exc:
         parser.exit(127, f"pimax-openxr: {exc}\n")

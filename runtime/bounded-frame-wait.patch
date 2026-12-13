@@ -1,0 +1,54 @@
+After each frame the compositor called vkQueueWaitIdle, which has no time
+limit and on NVIDIA direct mode also waits for the flip. Wait for the
+frame's own fence for at most one second instead, and say so in the log.
+
+This does not cure the NVIDIA stall met with an in-process compositor: the
+next frame then blocks on submit. It is in the service build because that
+build was proven on a headset with it and has not been tried without.
+
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -686,6 +686,24 @@
+ 	r->fenced_buffer = -1;
+ }
+ 
++static void
++renderer_wait_for_frame_fence(struct comp_renderer *r)
++{
++	COMP_TRACE_MARKER();
++
++	if (r->fenced_buffer < 0) {
++		return;
++	}
++
++	struct vk_bundle *vk = &r->c->base.vk;
++	VkResult ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, U_TIME_1S_IN_NS);
++	if (ret == VK_TIMEOUT) {
++		COMP_WARN(r->c, "Frame did not finish rendering within one second");
++	} else if (ret != VK_SUCCESS) {
++		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_str_result(ret));
++	}
++}
++
+ static inline bool
+ requires_present_acquire_wait(struct comp_renderer *r)
+ {
+@@ -1226,13 +1244,12 @@
+ 	}
+ 
+ 	/*
+-	 * This fixes a lot of validation issues as it makes sure that the
+-	 * command buffer has completed and all resources referred by it can
+-	 * now be manipulated.
+-	 *
+-	 * This is done after a swap so isn't time critical.
++	 * Make sure that the command buffer has completed, so all resources
++	 * referred by it can now be manipulated. Wait on this frame's own
++	 * fence with a limit: vkQueueWaitIdle has none, and on NVIDIA direct
++	 * mode it also waits for the flip, which can stall forever.
+ 	 */
+-	renderer_wait_queue_idle(r);
++	renderer_wait_for_frame_fence(r);
+ 
+ 	/*
+ 	 * Free any resources and finalize the scratch images,

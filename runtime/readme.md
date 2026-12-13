@@ -10,7 +10,22 @@ pimax-openxr hello_xr -g Vulkan2
 
 To run from a checkout on X11, build the launcher and start the sample with `bin/pimax-run`. [Checkout commands](../readme.md#check-the-lenses)
 
-The NixOS module builds the launcher with the workstation's package set. The launcher sets `XR_RUNTIME_JSON`, `VIT_SYSTEM_LIBRARY_PATH` and `PIMAX_GPU` in the client process. Monado runs in-process and the client owns the headset until it exits. When a saved room exists, the driver opens a temporary frame buffer and runs the room matcher at startup. It stops the matcher and releases the buffer after recognition or timeout. Set `PIMAX_ROOMMAP=0` to disable recall for one session. [Room setup](../docs/room-setup.md)
+The NixOS module builds the launcher with the workstation's package set. The launcher sets `XR_RUNTIME_JSON`, `VIT_SYSTEM_LIBRARY_PATH` and `PIMAX_GPU` in the client process. With `pimax-openxr`, Monado runs in-process and the client owns the headset until it exits. When a saved room exists, the driver opens a temporary frame buffer and runs the room matcher at startup. It stops the matcher and releases the buffer after recognition or timeout. Set `PIMAX_ROOMMAP=0` to disable recall for one session. [Room setup](../docs/room-setup.md)
+
+## One process or two
+
+The runtime is built twice from the same source. `pimax-openxr` loads
+it into the app. Room setup, the gaze tools and the panel check use that
+build. Room setup finds the driver's files by the app's process id.
+
+`pimax-openxr --service`, which `pimax-run` uses, starts `monado-service`
+first and runs the app as its client. On an RTX 4080 a packaged Unreal
+game with its desktop mirror froze the lenses in 12 of 20 in-process
+sessions, mostly within 35 seconds: the compositor thread never returned
+from the NVIDIA driver. As a service the same game ran 25 minutes, and
+one of six sessions stopped presenting for a reason not yet found. The
+service build carries `bounded-frame-wait.patch` because it was proven
+with it. Service mode on AMD is untested.
 
 Tracking uses the desktop user's private `XDG_RUNTIME_DIR` (mode 0700).
 Basalt reads camera calibration from exclusive 0600 files in a temporary
@@ -104,7 +119,8 @@ default log level. [Windows capture and Linux comparison](https://github.com/lau
 
 The runtime reads factory calibration from the headset and keeps user state under `${XDG_CONFIG_HOME:-$HOME/.config}/monado/pimax_p3c/`. Local display and controller models take priority over the packaged defaults. The host supplies its GPU driver.
 
-Monado and Basalt load inside the application. The NixOS 26.05 build
+Monado's OpenXR library loads inside the application, in service mode
+too. The NixOS 26.05 build
 loads with glibc 2.42 and the NixOS 26.11 build with glibc 2.44. A
 client that supplies glibc 2.40 cannot load either build. Check this
 when using Steam or another application container. Checkout builds

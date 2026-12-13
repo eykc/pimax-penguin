@@ -1,7 +1,12 @@
 # Run OpenXR applications
 
 From the graphical desktop, use `pimax-run` to launch one application
-with Penguin's OpenXR runtime. The app owns the headset until it exits.
+with Penguin's OpenXR runtime. The headset is the app's until it exits.
+
+`pimax-run` starts the runtime as `monado-service`, a process of its
+own, and stops it when the app exits. An app that draws a desktop window
+from the process that also drives the lenses can freeze the picture on
+NVIDIA cards. [Why](../runtime/readme.md#one-process-or-two)
 
 ```sh
 pimax-run hello_xr -g Vulkan2

@@ -45,8 +45,9 @@ let
     patches = [ ./serde-json.patch ];
     hash = "sha256-nERjKS13GfE2M+JCb05AbLSDSjJJYjYznZk7z/BwPO8=";
   };
-  monado = (pkgs.monado.override { serviceSupport = false; onnxruntime = hands.onnx; }).overrideAttrs (prev: {
-    pname = "pimax-monado";
+  # The compositor runs inside the app, or as monado-service in a process of its own.
+  build = serviceSupport: (pkgs.monado.override { inherit serviceSupport; onnxruntime = hands.onnx; }).overrideAttrs (prev: {
+    pname = "pimax-monado" + lib.optionalString serviceSupport "-service";
     version = "unstable-6461587";
     inherit src cargoDeps;
     patches = [
@@ -65,7 +66,8 @@ let
       ./room/status.patch
       ./room/private-runtime.patch
       ./bounded-shutdown.patch
-    ];
+    ]
+    ++ lib.optional serviceSupport ./bounded-frame-wait.patch;
     env = (prev.env or { }) // {
       PIMAX_CONFIG_DATA = "${displayConfigs}";
       PIMAX_GPU_PYTHON = lib.getExe pkgs.python3;
@@ -107,10 +109,14 @@ let
       (lib.cmakeBool "XRT_OPENXR_INSTALL_ACTIVE_RUNTIME" false)
     ];
   });
+  monado = build false;
+  service = build true;
   handTests = import ./hand-tracking/check.nix { inherit pkgs monado; inherit (hands) models; };
   launcherScript = pkgs.replaceVars ./pimax-openxr {
     python = lib.getExe pkgs.python3;
     manifest = "${monado}/share/openxr/1/openxr_monado.json";
+    service = "${service}/bin/monado-service";
+    serviceManifest = "${service}/share/openxr/1/openxr_monado.json";
     tracker = "${basalt}/lib/libbasalt.so";
   };
   roomSetup = pkgs.replaceVars ./room/setup.py {
@@ -153,6 +159,7 @@ in
   handTrackingReplay = handTests.replay;
   inherit
     monado
+    service
     basalt
     eyes
     eyeCameras
