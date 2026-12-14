@@ -25,29 +25,34 @@ session. The earlier settings return when the app exits.
 
 ## Fit the lenses to the wearer
 
-Leave the app running under `pimax-run`. Once the wearer is looking
-straight ahead with both eyes open, run this in a second terminal.
+Leave the app running under `pimax-run`. In a second terminal, choose
+one command. From a checkout, use `out/runtime/bin/pimax-ipd`.
 
 ```sh
-pimax-ipd
+pimax-ipd --status    # Read the physical lens spacing
+pimax-ipd             # Estimate from both eyes and adjust once
+pimax-ipd --set 63    # Set a known distance PD in millimetres
 ```
 
-The running driver samples both eyes and adjusts lens spacing once.
-The terminal prints the physical spacing reported by the headset.
-After the reading agrees with the target, a small caption such as
+For automatic fitting, look straight ahead with both eyes open.
+The terminal shows the driver's estimate and the physical spacing
+reported by the headset. A successful motor adjustment confirms the
+spacing only. If you know your distance PD, use `--set` with the
+binocular total, for example `--set 64.5`. This works without eye
+tracking. Dream Air accepts targets from 58 to 72 mm.
+
+After the physical reading agrees with the target, a small caption such as
 **64 mm IPD set** appears below the center of view for 1.5 seconds.
 The caption uses the shared OpenXR service. An in-process session
-can report the result in the terminal only. From a checkout, use
-`out/runtime/bin/pimax-ipd` from the same build as `pimax-run`.
+can report the result in the terminal only.
 
-Use `pimax-ipd --status` to read the current spacing without moving
-the lenses. This is the headset setting. The driver's automatic target
-is an estimate limited to 58–72 mm. For another wearer run `pimax-ipd`
-again. Room setup and launching an app do not trigger a measurement.
-Penguin keeps no per-wearer IPD profile. The one-shot request lives
-in `$XDG_RUNTIME_DIR/pimax-p3c/settings.json` and expires with the
-runtime. An explicit `PIMAX_IPD_MM` sets a fixed spacing and blocks
-automatic adjustment until cleared.
+Run `pimax-ipd` again for the next wearer. Each adjustment replaces
+the last one. Penguin saves no IPD profile with the wearer or room.
+Room setup and launching an app do not trigger a measurement.
+The driver reads requests from `$XDG_RUNTIME_DIR/pimax-p3c/settings.json`
+and reports spacing in `status.json` beside it. `--set` releases its
+temporary override after adjustment. A fixed `PIMAX_IPD_MM` supplied
+at launch blocks both adjustment modes until cleared.
 
 ## Unreal
 

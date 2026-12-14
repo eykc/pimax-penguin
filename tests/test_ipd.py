@@ -34,8 +34,10 @@ class IpdTests(unittest.TestCase):
         self.settings = self.state / "settings.json"
         self.now = 1000.0
         self.next_snapshot = None
+        self.on_settings = None
         self.data = {
             "version": 1, "model": "DreamAir", "serial": "fixture",
+            "manual_ipd_mm": None,
             "runtime_started_unix_ms": 100, "ipd_mm": 63.0, "eye_tracking": {"enabled": True},
             "auto_ipd": {"at": 0, "state": "idle", "target_ipd_mm": None},
         }
@@ -63,9 +65,11 @@ class IpdTests(unittest.TestCase):
 
     def tick(self, seconds):
         self.now += seconds
-        if self.next_snapshot and self.settings.exists():
+        if self.settings.exists() and (self.on_settings or self.next_snapshot):
             values = json.loads(self.settings.read_text())
-            if ipd.TRIGGER in values:
+            if self.on_settings:
+                self.on_settings(values)
+            elif ipd.TRIGGER in values:
                 self.next_snapshot(int(values[ipd.TRIGGER]))
         self.publish()
 
@@ -75,6 +79,137 @@ class IpdTests(unittest.TestCase):
             "at": at, "state": state, "target_ipd_mm": target,
             "message": "Could not detect both eyes" if state == "failed" else None,
         }
+
+    def set_spacing(self, mm):
+        with patch.object(sys, "argv", ["pimax-ipd", "--set", str(mm)]):
+            ipd.main()
+
+    def test_known_spacing_waits_for_the_lenses_and_releases_the_override(self):
+        self.data.update(ipd_mm=60, eye_tracking={"enabled": False})
+        self.publish()
+        settings = {"PIMAX_BRIGHTNESS": "50", ipd.MANUAL: None, ipd.TRIGGER: "50"}
+        self.settings.write_text(json.dumps(settings))
+        original_time = self.settings.stat().st_mtime_ns
+        requests = []
+
+        def tick(values):
+            requested = values.get(ipd.MANUAL)
+            self.assertEqual(values[ipd.TRIGGER], "50")
+            self.assertEqual(values["PIMAX_BRIGHTNESS"], "50")
+            self.data["manual_ipd_mm"] = requested
+            requests.append(requested)
+            if requests.count("63") == 2:
+                self.data["ipd_mm"] = 62.99
+
+        self.on_settings = tick
+        self.set_spacing(63)
+        self.assertEqual(requests, [None, "63", "63", None])
+        self.assertEqual(self.stdout.getvalue(), "Physical lens spacing: 62.99 mm\n")
+        self.usb.assert_not_called()
+        self.spawn.assert_called_once_with([self.notice, "62.99"], check=True, timeout=7, capture_output=True)
+        self.assertEqual(json.loads(self.settings.read_text()), settings)
+        self.assertEqual(self.settings.stat().st_mtime_ns, original_time)
+
+    def test_known_spacing_then_auto_for_the_next_wearer(self):
+        def tick(values):
+            self.data["manual_ipd_mm"] = values.get(ipd.MANUAL)
+            if ipd.MANUAL in values:
+                self.data["ipd_mm"] = float(values[ipd.MANUAL])
+
+        self.on_settings = tick
+        self.set_spacing(64.5)
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        self.assertIn("64.5 mm", self.stdout.getvalue())
+        self.on_settings = None
+        self.next_snapshot = self.report
+        ipd.main()
+        self.assertIn("Automatic estimate: 65.5 mm", self.stdout.getvalue())
+        self.assertNotIn(ipd.MANUAL, json.loads(self.settings.read_text()))
+
+    def test_known_spacing_requires_acknowledgement_even_at_current_spacing(self):
+        with patch.object(ipd, "ADJUST_SECONDS", 1):
+            with self.assertRaisesRegex(ipd.IpdError, "readback"):
+                self.set_spacing(63)
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        self.spawn.assert_not_called()
+
+    def test_known_spacing_requires_release_before_notice(self):
+        def tick(values):
+            if ipd.MANUAL in values:
+                self.data["manual_ipd_mm"] = values[ipd.MANUAL]
+
+        self.on_settings = tick
+        with self.assertRaisesRegex(ipd.IpdError, "releasing"):
+            self.set_spacing(63)
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        self.spawn.assert_not_called()
+
+    def test_manual_request_preserves_concurrent_settings_change(self):
+        def change(values):
+            self.settings.write_text('{"PIMAX_BRIGHTNESS":"45"}')
+            self.data["manual_ipd_mm"] = values[ipd.MANUAL]
+
+        self.on_settings = change
+        with self.assertRaisesRegex(ipd.IpdError, "settings changed"):
+            self.set_spacing(63)
+        self.assertEqual(json.loads(self.settings.read_text()), {"PIMAX_BRIGHTNESS": "45"})
+        self.spawn.assert_not_called()
+
+    def test_manual_request_releases_on_session_change(self):
+        def restart(values):
+            self.data["runtime_started_unix_ms"] += 500
+
+        self.on_settings = restart
+        with self.assertRaisesRegex(ipd.IpdError, "session changed"):
+            self.set_spacing(64)
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        self.spawn.assert_not_called()
+
+    def test_interrupted_set_leaves_the_previous_trigger_alone(self):
+        previous = {ipd.TRIGGER: "50"}
+        self.settings.write_text(json.dumps(previous))
+
+        def interrupt(values):
+            if ipd.MANUAL in values:
+                raise KeyboardInterrupt
+
+        self.on_settings = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.set_spacing(67)
+        self.assertEqual(json.loads(self.settings.read_text()), previous)
+        self.spawn.assert_not_called()
+
+    def test_manual_request_cannot_race_a_new_automatic_fit(self):
+        self.on_settings = lambda values: self.report(999999, actual=63)
+        with self.assertRaisesRegex(ipd.IpdError, "superseded"):
+            self.set_spacing(63)
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        self.spawn.assert_not_called()
+
+    def test_known_spacing_protects_existing_and_pending_requests(self):
+        for values, error in [({ipd.MANUAL: "66"}, "manual"), ({ipd.TRIGGER: "900000"}, "pending")]:
+            with self.subTest(values=values):
+                self.settings.write_text(json.dumps(values))
+                with self.assertRaisesRegex(ipd.IpdError, error):
+                    self.set_spacing(64)
+                self.assertEqual(json.loads(self.settings.read_text()), values)
+        self.spawn.assert_not_called()
+
+    def test_legacy_driver_without_manual_status_never_receives_a_setting(self):
+        del self.data["manual_ipd_mm"]
+        self.publish()
+        with self.assertRaisesRegex(ipd.IpdError, "cannot verify"):
+            self.set_spacing(64)
+        self.assertFalse(self.settings.exists())
+
+    def test_invalid_targets_and_conflicting_modes_do_not_write(self):
+        for args in (["57.9"], ["72.1"], ["nan"], ["inf"], ["bad"], ["64", "--status"], []):
+            with self.subTest(args=args), patch.object(sys, "argv", ["pimax-ipd", "--set", *args]):
+                with self.assertRaises(SystemExit) as raised:
+                    ipd.main()
+                self.assertEqual(raised.exception.code, 2)
+        self.assertFalse(self.settings.exists())
+        self.spawn.assert_not_called()
 
     def test_command_matches_request_and_waits_for_physical_lenses(self):
         self.settings.write_text(json.dumps({"PIMAX_BRIGHTNESS": "50", "PIMAX_IPD_MM": None}))
