@@ -79,6 +79,16 @@ pimax-run UnrealEditor ./MyGame.uproject
 pimax-run ue .
 ```
 
+Project launchers work too. For example, from Presence House:
+
+```sh
+pimax-run ./tools/editor
+```
+
+Penguin passes the Editor's Play/Stop setting through Unreal's inherited
+`UE-CmdLineArgs`, preserving any arguments already there. The project
+launcher can start its services and tracking before opening the Editor.
+
 Choose **Play → VR Preview**. Stop exits that preview. Close the Editor
 to release the headset for a different app. Enable OpenXR Hand Tracking
 and OpenXR Eye Tracker in projects that use those extensions.

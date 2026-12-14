@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,9 +24,11 @@ class SessionTest(unittest.TestCase):
         fake_bin = Path(temp.name)
         manager = fake_bin / "systemd-run"
         manager.write_text(
-            "#!/bin/sh\n"
-            "printf 'node_reuse_disabled=%s\\n' \"${MSBUILDDISABLENODEREUSE:-0}\"\n"
-            "printf '%s\\n' \"$@\"\n"
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "print('node_reuse_disabled=' + os.environ.get('MSBUILDDISABLENODEREUSE', '0'))\n"
+            "print('ue_arguments=' + os.environ.get('UE-CmdLineArgs', ''))\n"
+            "print(*sys.argv[1:], sep='\\n')\n"
         )
         manager.chmod(0o755)
         self.stopped = fake_bin / "stopped"
@@ -37,6 +40,7 @@ class SessionTest(unittest.TestCase):
         steam.chmod(0o755)
         self.env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "XDG_SESSION_TYPE": "x11"}
         self.env.pop("MSBUILDDISABLENODEREUSE", None)
+        self.env.pop("UE-CmdLineArgs", None)
         self.generic = fake_bin / "out/runtime/bin/pimax-run"
         self.generic.parent.mkdir(parents=True)
         script = (ROOT / "runtime/pimax-run.sh").read_text()
@@ -62,19 +66,34 @@ class SessionTest(unittest.TestCase):
             self.assertIn("--property=RuntimeMaxSec=48s", cmd)
             self.assertEqual(cmd[-4:], [str(ROOT / "bin/pimax-audio"), "--output", "bt", "true"])
 
-    def test_generic_launcher_keeps_the_editor_and_native_apps_until_exit(self):
-        for app, flags in [
-            (["ue", "."], ["-openxrpiekeepinstance"]),
-            (["/run/current-system/sw/bin/ue", "project with spaces", "-log"], ["-openxrpiekeepinstance"]),
-            (["/path/to/UnrealEditor"], ["-openxrpiekeepinstance"]),
-            (["ue"], []),
-            (["./Other Game", "two words"], []),
-            (["./Linux/unrelated.sh"], []),
+    def test_generic_launcher_preserves_editor_wrapper_and_native_commands(self):
+        for app in [
+            ["ue", "."],
+            ["/run/current-system/sw/bin/ue", "project with spaces", "-log"],
+            ["/path/to/UnrealEditor"],
+            ["ue"],
+            ["./tools/editor", "--tracking", "-Example=two words"],
+            ["./Other Game", "two words"],
+            ["./Linux/unrelated.sh"],
         ]:
-            cmd = subprocess.check_output([self.generic, *app], cwd=self.build, env=self.env, text=True).splitlines()
-            self.assertFalse(any("RuntimeMaxSec=" in arg for arg in cmd))
-            expected = ["--service", "--", str(ROOT / "bin/pimax-audio"), *app, *flags]
-            self.assertEqual(cmd[-len(expected):], expected)
+            with self.subTest(app=app):
+                cmd = subprocess.check_output([self.generic, *app], cwd=self.build,
+                                              env=self.env, text=True).splitlines()
+                self.assertFalse(any("RuntimeMaxSec=" in arg for arg in cmd))
+                self.assertIn("ue_arguments=-openxrpiekeepinstance", cmd)
+                expected = ["--service", "--", str(ROOT / "bin/pimax-audio"), *app]
+                self.assertEqual(cmd[-len(expected):], expected)
+
+    def test_editor_environment_preserves_existing_arguments_through_wrappers(self):
+        existing = '-log -Example="two words"'
+        for session_type in ("x11", "wayland"):
+            with self.subTest(session_type=session_type):
+                cmd = subprocess.check_output(
+                    [self.generic, "./tools/editor"], cwd=self.build,
+                    env=self.env | {"XDG_SESSION_TYPE": session_type, "UE-CmdLineArgs": existing},
+                    text=True).splitlines()
+                self.assertIn(f"ue_arguments={existing} -openxrpiekeepinstance", cmd)
+                self.assertEqual(cmd[-1], "./tools/editor")
 
     def test_generic_launcher_adapts_the_packaged_game(self):
         option = "-Example=two words"
@@ -93,17 +112,14 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("expected an executable", result.stderr)
 
-    def test_x11_editor_releases_msbuild_workers(self):
-        for session_type, app, disabled in [
-            ("x11", ["ue", "."], 1),
-            ("x11", ["/path/to/UnrealEditor"], 1),
-            ("x11", ["./Linux/SampleGame.sh"], 0),
-            ("wayland", ["ue", "."], 0),
-        ]:
-            with self.subTest(session_type=session_type, app=app):
-                cmd = subprocess.check_output([self.generic, *app], cwd=self.build,
-                                              env=self.env | {"XDG_SESSION_TYPE": session_type}, text=True)
-                self.assertEqual(cmd.splitlines()[0], f"node_reuse_disabled={disabled}")
+    def test_x11_session_releases_msbuild_workers_through_any_wrapper(self):
+        for session_type, disabled in (("x11", 1), ("wayland", 0)):
+            for app in (["ue", "."], ["/path/to/UnrealEditor"], ["./tools/editor"],
+                        ["./Linux/SampleGame.sh"], ["./Other Game"]):
+                with self.subTest(session_type=session_type, app=app):
+                    cmd = subprocess.check_output([self.generic, *app], cwd=self.build,
+                                                  env=self.env | {"XDG_SESSION_TYPE": session_type}, text=True)
+                    self.assertEqual(cmd.splitlines()[0], f"node_reuse_disabled={disabled}")
 
     def test_conflicting_deadlines_are_rejected(self):
         cmd = [ROOT / "bin/pimax-session", "--seconds", "45", "--until-exit", "true"]

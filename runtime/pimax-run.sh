@@ -24,21 +24,18 @@ if [[ $# == 0 ]]; then echo "$usage" >&2; exit 2; fi
 export OXR_DISABLE_QUAD_VIEWS=${OXR_DISABLE_QUAD_VIEWS:-1}
 export XRT_COMPOSITOR_COMPUTE=${XRT_COMPOSITOR_COMPUTE:-0}
 
+# Unreal reads this through project launchers as well as direct Editor commands.
+# Keep Monado's devices across Play/Stop; each preview gets a new XR session.
+unreal_args=$(printenv UE-CmdLineArgs || true)
+unreal_args="${unreal_args:+$unreal_args }-openxrpiekeepinstance"
+
 display=()
 if [[ ${XDG_SESSION_TYPE:-} == x11 ]]; then
     display=(@tools@/bin/pimax-x11-run)
+    # Idle MSBuild nodes can retain the X11 display lease after the Editor exits.
+    export MSBUILDDISABLENODEREUSE=1
 fi
 case "$1" in
-    ue|*/ue|UnrealEditor|*/UnrealEditor)
-        # Keep Monado's devices across Play/Stop. Each VR Preview gets a new XR session.
-        if [[ ${1##*/} != ue || $# -gt 1 ]]; then
-            set -- "$@" -openxrpiekeepinstance
-        fi
-        # Idle MSBuild nodes can inherit the X11 display lease and keep it past Editor exit.
-        if [[ ${XDG_SESSION_TYPE:-} == x11 ]]; then
-            export MSBUILDDISABLENODEREUSE=1
-        fi
-        ;;
     */*.sh)
         name=${1##*/}
         if [[ -d ${1%/*}/${name%.sh}/Binaries/Linux ]]; then
@@ -57,5 +54,5 @@ case "$1" in
         ;;
 esac
 openxr=$(dirname "$(readlink -f "$0")")/pimax-openxr
-exec @tools@/bin/pimax-session "${limit[@]}" -- \
+exec env "UE-CmdLineArgs=$unreal_args" @tools@/bin/pimax-session "${limit[@]}" -- \
     "${display[@]}" "$openxr" --service -- @tools@/bin/pimax-audio "${audio[@]}" "$@"
