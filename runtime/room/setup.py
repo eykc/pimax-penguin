@@ -118,7 +118,6 @@ def scan(room, runtime_dir, scratch, args):
                PIMAX_CONSTELLATION="1" if use_controller else "0",
                PIMAX_HAND_TRACKING="1" if not use_controller and args.starting_height is None else "0")
     env.setdefault("XRT_COMPOSITOR_COMPUTE", "0")
-    env.setdefault("XRT_COMPOSITOR_SCALE_PERCENTAGE", "40")
     phase(status, "starting", "Hold the headset at its starting height until tracking is ready.")
     contact = scratch / "contact.json"
     viewer_args = [OPENXR, VIEWER, "--no-overlay", "--status-file", status]

@@ -23,7 +23,6 @@ if [[ $# == 0 ]]; then echo "$usage" >&2; exit 2; fi
 
 export OXR_DISABLE_QUAD_VIEWS=${OXR_DISABLE_QUAD_VIEWS:-1}
 export XRT_COMPOSITOR_COMPUTE=${XRT_COMPOSITOR_COMPUTE:-0}
-export XRT_COMPOSITOR_SCALE_PERCENTAGE=${XRT_COMPOSITOR_SCALE_PERCENTAGE:-40}
 
 display=()
 if [[ ${XDG_SESSION_TYPE:-} == x11 ]]; then

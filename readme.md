@@ -48,9 +48,13 @@ bin/pimax-run --seconds 45 ./out/stereo/bin/pimax-stereo
 ```
 
 The headset scans out at 7104 × 3840. Render scale changes the resolution
-of the application views. On X11 the launcher wakes the display receiver
-and prepares the headset output for direct presentation. On a system with
-multiple GPUs, set `PIMAX_GPU` to `amd` or `nvidia` if automatic selection
+of the application views. Apps and room setup use the runtime's default render
+scale. Set `XRT_COMPOSITOR_SCALE_PERCENTAGE` before launching to choose another
+scale; the launcher preserves that choice for editor and packaged apps alike.
+
+On X11 the launcher wakes the display receiver and prepares the headset output
+for direct presentation. On a system with multiple GPUs, set `PIMAX_GPU` to
+`amd` or `nvidia` if automatic selection
 cannot identify the display connection. [Runtime and GPU options](runtime/readme.md)
 
 If the bridge reports `Panel locked off!!!` and the lenses remain dark,
