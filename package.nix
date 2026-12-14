@@ -27,7 +27,7 @@ stdenvNoCC.mkDerivation {
       --replace-fail 'HELLO_XR = "hello_xr"' 'HELLO_XR = "${lib.getBin openxr-loader}/bin/hello_xr"'
     commands=(pimax-penguin pimax-check-panel-sleep pimax-probe pimax-imu pimax-calibration pimax-panel-status pimax-wake pimax-x11-run pimax-session pimax-audio pimax-pair)
     install -Dm755 -t "$tools" "''${commands[@]}"
-    install -m644 -t "$tools" pimax_hid.py pimax_drm.py
+    install -m644 -t "$tools" pimax_hid.py pimax_drm.py pimax_usb.py
     mkdir -p "$out/bin"
     for cmd in "''${commands[@]}"; do
       ln -s "../libexec/pimax-penguin/$cmd" "$out/bin/$cmd"

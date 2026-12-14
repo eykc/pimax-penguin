@@ -20,6 +20,7 @@ pkgs.stdenv.mkDerivation {
   '';
   installPhase = ''
     install -Dm755 ${../../bin/pimax-ipd} "$out/libexec/pimax-ipd"
+    install -m644 ${../../bin/pimax_usb.py} "$out/libexec/pimax_usb.py"
     install -m755 notice "$out/libexec/pimax-ipd-notice"
     wrapProgram "$out/libexec/pimax-ipd-notice" \
       --set XR_RUNTIME_JSON "${service}/share/openxr/1/openxr_monado.json"

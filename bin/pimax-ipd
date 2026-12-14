@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from pimax_usb import eye_usb_access
+
 
 TRIGGER = "PIMAX_AUTO_IPD_AT"
 MAX_AGE_MS = 3500
@@ -19,6 +21,15 @@ POLL_SECONDS = 0.15
 ADJUST_SECONDS = 18
 # Dream Air can report 57.89 mm at the nominal 58 mm end stop.
 READBACK_TOLERANCE_MM = 0.15
+
+WAITING_MESSAGES = {
+    "needs access": "This user lacks read/write access to USB 2104:0561. "
+                    "Apply the Pimax udev rule and reconnect the headset in the active desktop session.",
+    "not detected": "The Dream Air eye tracker (USB 2104:0561) is not visible. Check the headset USB connection.",
+    "ready": "USB 2104:0561 is accessible. "
+             "The tracker may still be starting or another process may be using it.",
+    "unknown": "USB access could not be checked.",
+}
 
 
 class IpdError(Exception):
@@ -54,6 +65,16 @@ def state_directory():
 
 def valid_mm(value, tolerance=0):
     return type(value) in (int, float) and 58 - tolerance <= value <= 72 + tolerance
+
+
+def eye_diagnostics(snapshot):
+    """Return a USB check only when the runtime is waiting, plus a readable eye status."""
+    eye = snapshot.get("eye_tracking")
+    state = eye.get("state") if isinstance(eye, dict) else None
+    if state == "waiting for EyeChip":
+        access = eye_usb_access()
+        return access, "The runtime is waiting for EyeChip. " + WAITING_MESSAGES[access]
+    return None, state if isinstance(state, str) else None
 
 
 def status(directory):
@@ -151,6 +172,9 @@ def adjust(directory):
             raise IpdError("The driver already has an IPD adjustment in progress")
         if type(result.get("at")) is not int:
             raise IpdError("The driver has no IPD request timestamp")
+        access, diagnosis = eye_diagnostics(first)
+        if access == "needs access":
+            raise IpdError(diagnosis)
         at = request(directory, first)
         print("Look straight ahead and keep both eyes visible.", flush=True)
         deadline = time.monotonic() + ADJUST_SECONDS
@@ -168,7 +192,12 @@ def adjust(directory):
             if ack != at or data["updated_unix_ms"] < at:
                 continue
             if result.get("state") == "failed":
-                raise IpdError(result.get("message") or "The driver could not measure both eyes")
+                message = result.get("message")
+                if not message or (isinstance(message, str) and message.startswith("Could not detect both eyes")):
+                    access, diagnosis = eye_diagnostics(data)
+                    if access:
+                        message = diagnosis
+                raise IpdError(message or "The driver could not measure both eyes")
             if result.get("state") == "done":
                 target = result.get("target_ipd_mm")
                 actual = data.get("ipd_mm")
@@ -192,7 +221,10 @@ def main():
         actual = data.get("ipd_mm")
         if not valid_mm(actual, READBACK_TOLERANCE_MM):
             raise IpdError("Physical lens spacing unavailable")
-        print(f"Physical IPD: {actual:g} mm")
+        print(f"Physical lens spacing: {actual:g} mm")
+        _, diagnosis = eye_diagnostics(data)
+        if diagnosis:
+            print(f"Eye tracking: {diagnosis}")
         return
     actual = adjust(directory)
     print(f"Physical IPD: {actual:g} mm", flush=True)

@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin/pimax-ipd"
+sys.path.insert(0, str(SCRIPT.parent))
+from pimax_usb import eye_usb_access
+
 loader = SourceFileLoader("pimax_ipd", str(SCRIPT))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 ipd = importlib.util.module_from_spec(spec)
@@ -45,6 +48,7 @@ class IpdTests(unittest.TestCase):
         self.stack.enter_context(patch.object(ipd.time, "monotonic", side_effect=lambda: self.now))
         self.stack.enter_context(patch.object(ipd.time, "sleep", side_effect=self.tick))
         self.stack.enter_context(patch.object(sys, "argv", ["pimax-ipd"]))
+        self.usb = self.stack.enter_context(patch.object(ipd, "eye_usb_access", return_value="ready"))
         self.notice = self.runtime / "pimax-ipd-notice"
         self.notice.touch()
         self.stack.enter_context(patch.object(ipd, "__file__", str(self.runtime / "pimax-ipd")))
@@ -101,6 +105,67 @@ class IpdTests(unittest.TestCase):
         with self.assertRaisesRegex(ipd.IpdError, "both eyes"):
             ipd.main()
         self.spawn.assert_not_called()
+        self.usb.assert_not_called()
+
+    def test_waiting_and_denied_leaves_settings_untouched(self):
+        self.data["eye_tracking"]["state"] = "waiting for EyeChip"
+        self.publish()
+        self.settings.write_text('{"PIMAX_BRIGHTNESS":"50"}')
+        self.usb.return_value = "needs access"
+        with self.assertRaisesRegex(ipd.IpdError, "lacks read/write access"):
+            ipd.main()
+        self.assertEqual(self.settings.read_text(), '{"PIMAX_BRIGHTNESS":"50"}')
+        self.spawn.assert_not_called()
+
+    def test_eye_sample_failure_reports_what_is_waiting_at_failure(self):
+        def fail(at):
+            self.data["eye_tracking"]["state"] = "waiting for EyeChip"
+            self.report(at, state="failed")
+
+        for access, message in [("needs access", "lacks read/write access"),
+                                ("not detected", "not visible"), ("ready", "may still be starting")]:
+            with self.subTest(access=access):
+                self.data["eye_tracking"]["state"] = "idle"
+                self.publish()
+                self.usb.return_value = access
+                self.next_snapshot = fail
+                with self.assertRaisesRegex(ipd.IpdError, message):
+                    ipd.main()
+        self.spawn.assert_not_called()
+
+    def test_receiving_eye_data_does_not_report_a_usb_problem(self):
+        self.data["eye_tracking"]["state"] = "receiving; no gaze"
+        self.publish()
+        self.usb.return_value = "needs access"
+        self.next_snapshot = lambda at: self.report(at, state="failed")
+        with self.assertRaisesRegex(ipd.IpdError, "both eyes"):
+            ipd.main()
+        self.usb.assert_not_called()
+
+    def test_accessible_eye_tracker_can_start_during_adjustment(self):
+        self.data["eye_tracking"]["state"] = "waiting for EyeChip"
+        self.publish()
+        self.usb.return_value = "ready"
+
+        def succeed(at):
+            self.data["eye_tracking"]["state"] = "gaze detected"
+            self.report(at)
+
+        self.next_snapshot = succeed
+        ipd.main()
+        self.assertIn("65.5 mm", self.stdout.getvalue())
+        self.usb.assert_called_once_with()
+
+    def test_motor_failure_keeps_its_own_message(self):
+        def fail(at):
+            self.data["eye_tracking"]["state"] = "waiting for EyeChip"
+            self.report(at, state="failed")
+            self.data["auto_ipd"]["message"] = "Motor command failed"
+
+        self.next_snapshot = fail
+        with self.assertRaisesRegex(ipd.IpdError, "Motor command failed"):
+            ipd.main()
+        self.usb.assert_not_called()
 
     def test_driver_done_without_physical_readback_times_out(self):
         self.next_snapshot = lambda at: self.report(at, actual=63)
@@ -209,9 +274,40 @@ class IpdTests(unittest.TestCase):
     def test_status_does_not_write_or_notify(self):
         with patch.object(sys, "argv", ["pimax-ipd", "--status"]):
             ipd.main()
-        self.assertEqual(self.stdout.getvalue(), "Physical IPD: 63 mm\n")
+        self.assertEqual(self.stdout.getvalue(), "Physical lens spacing: 63 mm\n")
+        self.usb.assert_not_called()
         self.assertFalse(self.settings.exists())
         self.spawn.assert_not_called()
+
+    def test_status_shows_lens_spacing_and_eye_access_independently(self):
+        self.data["ipd_mm"] = 57.89
+        self.data["eye_tracking"]["state"] = "waiting for EyeChip"
+        self.publish()
+        self.usb.return_value = "needs access"
+        with patch.object(sys, "argv", ["pimax-ipd", "--status"]):
+            ipd.main()
+        self.assertIn("Physical lens spacing: 57.89 mm", self.stdout.getvalue())
+        self.assertIn("lacks read/write access", self.stdout.getvalue())
+        self.assertFalse(self.settings.exists())
+        self.spawn.assert_not_called()
+
+    def test_eye_usb_discovery_uses_the_matching_device_node(self):
+        sysfs = self.runtime / "sys"
+        dev = self.runtime / "dev"
+        eye = sysfs / "1-2"
+        eye.mkdir(parents=True)
+        for key, value in {"idVendor": "2104", "idProduct": "0561", "busnum": "1", "devnum": "9"}.items():
+            (eye / key).write_text(value + "\n")
+        node = dev / "001/009"
+        self.assertEqual(eye_usb_access(sysfs, dev), "not detected")
+        node.parent.mkdir(parents=True)
+        node.touch()
+        self.assertEqual(eye_usb_access(sysfs, dev), "ready")
+        with patch("pimax_usb.os.access", return_value=False) as access:
+            self.assertEqual(eye_usb_access(sysfs, dev), "needs access")
+            access.assert_called_once_with(node, os.R_OK | os.W_OK)
+        (eye / "idProduct").write_text("1234")
+        self.assertEqual(eye_usb_access(sysfs, dev), "not detected")
 
     def test_secondary_notice_failure_does_not_invalidate_physical_result(self):
         self.next_snapshot = self.report

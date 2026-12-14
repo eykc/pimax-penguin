@@ -16,8 +16,9 @@ import sys
 import time
 import tomllib
 
-from pimax_drm import attribute, pimax_connectors
+from pimax_drm import pimax_connectors
 from pimax_hid import find_interfaces, open_node
+from pimax_usb import eye_usb_access
 
 
 BIN = Path(__file__).resolve().parent
@@ -143,19 +144,6 @@ def eye_status(runtime, live):
     count = eye.get("eyes_detected")
     return {"state": eye.get("state") or "no current reading", **angles,
             "eyes_detected": count if type(count) is int and 0 <= count <= 2 else None}
-
-
-def eye_usb_access(sysfs=Path("/sys/bus/usb/devices"), dev=Path("/dev/bus/usb")):
-    for path in sysfs.glob("*/idVendor"):
-        usb = path.parent
-        if attribute(path) != "2104" or attribute(usb / "idProduct") != "0561":
-            continue
-        bus, number = (attribute(usb / k) for k in ("busnum", "devnum"))
-        if bus and number and bus.isdecimal() and number.isdecimal():
-            node = dev / bus.zfill(3) / number.zfill(3)
-            if node.exists():
-                return "ready" if os.access(node, os.R_OK | os.W_OK) else "needs access"
-    return "not detected"
 
 
 def snapshot(status_file, history, seconds):
