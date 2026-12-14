@@ -1,0 +1,11 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
+@@ -77,6 +77,8 @@
+         json!({
+             "version": 1,
+             "updated_unix_ms": unix_ms,
++            "runtime_started_unix_ms": crate::live::process_started_ms(),
++            "manual_ipd_mm": crate::live::get_str("PIMAX_IPD_MM"),
+             "model": self.model,
+             "serial": self.serial,
+             "firmware": self.info.firmware,

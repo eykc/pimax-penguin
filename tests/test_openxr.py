@@ -56,6 +56,16 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (126, ""))
         self.assertIn("the headset runtime did not start", result.stderr)
 
+    def test_shared_runtime_keeps_the_gpu_specific_x11_path(self):
+        env = dict(self.env, DISPLAY=":1", XDG_SESSION_TYPE="x11")
+        env.pop("XRT_COMPOSITOR_FORCE_RANDR", None)
+        for gpu, randr in [("amd", "1"), ("nvidia", "unset")]:
+            with self.subTest(gpu=gpu):
+                app = ["sh", "-c", 'echo "$PIMAX_GPU ${XRT_COMPOSITOR_FORCE_RANDR-unset} $XR_RUNTIME_JSON"']
+                result = subprocess.run([self.launcher, "--gpu", gpu, "--service", "--", *app],
+                                        env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout, f"{gpu} {randr} service.json\n")
+
     def test_without_the_service_the_app_loads_the_runtime_itself(self):
         result = subprocess.run([self.launcher, "--", "sh", "-c", 'echo "$XR_RUNTIME_JSON"'], env=self.env,
                                 capture_output=True, text=True)

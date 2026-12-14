@@ -64,6 +64,7 @@ let
       ./roommap/ring-writers.patch
       ./panel-sleep/bridge-status.patch
       ./room/status.patch
+      ./ipd/status.patch
       ./room/private-runtime.patch
       ./bounded-shutdown.patch
     ]
@@ -111,6 +112,7 @@ let
   });
   monado = build false;
   service = build true;
+  ipd = import ./ipd { inherit pkgs service; };
   handTests = import ./hand-tracking/check.nix { inherit pkgs monado; inherit (hands) models; };
   launcherScript = pkgs.replaceVars ./pimax-openxr {
     python = lib.getExe pkgs.python3;
@@ -148,6 +150,7 @@ let
     ln -s ../libexec/pimax-openxr "$out/bin/pimax-openxr"
     ln -s ../libexec/pimax-room-setup "$out/bin/pimax-room-setup"
     ln -s ../libexec/pimax-eye "$out/bin/pimax-eye"
+    ln -s ${ipd}/bin/pimax-ipd "$out/bin/pimax-ipd"
     ln -s ${eyeCameras}/bin/pimax-eye-cameras "$out/bin/pimax-eye-cameras"
     ln -s ${passthrough}/bin/xrpassthrough "$out/bin/xrpassthrough"
     ln -s ${monado}/share/steamvr-monado "$out/share/steamvr-monado"
@@ -160,6 +163,7 @@ in
   inherit
     monado
     service
+    ipd
     basalt
     eyes
     eyeCameras

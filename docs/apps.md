@@ -23,6 +23,32 @@ when none are connected. A graphics card that also
 feeds a monitor's speakers lends its audio to the headset for the
 session. The earlier settings return when the app exits.
 
+## Fit the lenses to the wearer
+
+Leave the app running under `pimax-run`. Once the wearer is looking
+straight ahead with both eyes open, run this in a second terminal.
+
+```sh
+pimax-ipd
+```
+
+The running driver samples both eyes and adjusts lens spacing once.
+The terminal prints the physical spacing reported by the headset.
+After the reading agrees with the target, a small caption such as
+**64 mm IPD set** appears below the center of view for 1.5 seconds.
+The caption uses the shared OpenXR service. An in-process session
+can report the result in the terminal only. From a checkout, use
+`out/runtime/bin/pimax-ipd` from the same build as `pimax-run`.
+
+Use `pimax-ipd --status` to read the current spacing without moving
+the lenses. This is the headset setting. The driver's automatic target
+is an estimate limited to 58–72 mm. For another wearer run `pimax-ipd`
+again. Room setup and launching an app do not trigger a measurement.
+Penguin keeps no per-wearer IPD profile. The one-shot request lives
+in `$XDG_RUNTIME_DIR/pimax-p3c/settings.json` and expires with the
+runtime. An explicit `PIMAX_IPD_MM` sets a fixed spacing and blocks
+automatic adjustment until cleared.
+
 ## Unreal
 
 From the packaged build directory, pass the game's Linux launcher to

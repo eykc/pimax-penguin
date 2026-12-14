@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Measure and adjust Dream Air lens spacing through the running Monado session."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+TRIGGER = "PIMAX_AUTO_IPD_AT"
+MAX_AGE_MS = 3500
+POLL_SECONDS = 0.15
+ADJUST_SECONDS = 18
+# Dream Air can report 57.89 mm at the nominal 58 mm end stop.
+READBACK_TOLERANCE_MM = 0.15
+
+
+class IpdError(Exception):
+    pass
+
+
+def read_json(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid():
+            raise IpdError(f"Expected a regular file owned by this user at {path}")
+        data = stream.read(65537)
+        if len(data) > 65536:
+            raise IpdError(f"{path.name} is too large")
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise IpdError(f"{path.name} must contain a JSON object")
+        return value, meta
+
+
+def state_directory():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.geteuid()}")
+    directory = runtime / "pimax-p3c"
+    if not runtime.is_absolute():
+        raise IpdError("XDG_RUNTIME_DIR must be absolute")
+    for path in (runtime, directory):
+        meta = path.lstat()
+        if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
+                or meta.st_mode & (0o077 if path == runtime else 0o022)):
+            raise IpdError(f"Unsafe runtime directory: {path}")
+    return directory
+
+
+def valid_mm(value, tolerance=0):
+    return type(value) in (int, float) and 58 - tolerance <= value <= 72 + tolerance
+
+
+def status(directory):
+    data, _ = read_json(directory / "status.json")
+    if data.get("version") != 1 or data.get("model") not in ("Dream Air", "DreamAir"):
+        raise IpdError("No supported Dream Air status")
+    updated = data.get("updated_unix_ms")
+    if type(updated) is not int or not 0 <= time.time_ns() // 1_000_000 - updated <= MAX_AGE_MS:
+        raise IpdError("No fresh Dream Air status; start the headset application first")
+    if not isinstance(data.get("auto_ipd"), dict):
+        raise IpdError("This driver does not report automatic IPD")
+    return data
+
+
+def live_status(directory):
+    first = status(directory)
+    deadline = time.monotonic() + MAX_AGE_MS / 1000
+    while time.monotonic() < deadline:
+        time.sleep(POLL_SECONDS)
+        data = status(directory)
+        if data.get("serial") != first.get("serial"):
+            raise IpdError("Headset changed while checking the runtime")
+        if data["updated_unix_ms"] > first["updated_unix_ms"]:
+            return data
+    raise IpdError("Dream Air status is no longer updating")
+
+
+def request(directory, snapshot):
+    path = directory / "settings.json"
+    try:
+        values, before = read_json(path)
+    except FileNotFoundError:
+        values, before = {}, None
+    if any(v is not None and not isinstance(v, str) for v in values.values()):
+        raise IpdError("Driver settings must have string or null values")
+    manual = snapshot.get("manual_ipd_mm", values.get("PIMAX_IPD_MM", os.environ.get("PIMAX_IPD_MM")))
+    if manual:
+        try:
+            fixed = float(manual)
+        except (ValueError, TypeError):
+            fixed = None
+        if valid_mm(fixed):
+            raise IpdError("A manual PIMAX_IPD_MM is configured; clear that override before automatic adjustment")
+
+    # Rewriting an old file makes *all* of its keys live again. Older drivers
+    # omit their start timestamp, so leave their pre-existing overrides alone.
+    if values.keys() - {TRIGGER}:
+        started = snapshot.get("runtime_started_unix_ms")
+        if type(started) is not int or not 0 < started <= snapshot["updated_unix_ms"]:
+            raise IpdError("Cannot verify the session age of existing settings; no settings changed")
+        if before.st_mtime_ns < started * 1_000_000:
+            raise IpdError("Existing settings predate this session; leaving them inactive")
+
+    previous = snapshot["auto_ipd"]["at"]
+    at = time.time_ns() // 1_000_000
+    saved_trigger = (values.get(TRIGGER) or "").strip()
+    if saved_trigger.isascii() and saved_trigger.isdecimal():
+        previous = max(previous, int(saved_trigger))
+    if at <= previous:
+        raise IpdError("A newer IPD request already exists; check the system clock")
+    values[TRIGGER] = str(at)
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".ipd-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(values, stream)
+            stream.flush()
+            if before is None:
+                os.link(temp, path)  # Never overwrite a concurrently created settings file.
+            else:
+                current = path.lstat()
+                if (not os.path.samestat(before, current)
+                        or before.st_mtime_ns != current.st_mtime_ns or before.st_size != current.st_size):
+                    raise IpdError("Driver settings changed during the request; try again")
+                os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return at
+
+
+def adjust(directory):
+    lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise IpdError("Another IPD adjustment is already running") from None
+        first = live_status(directory)
+        if not valid_mm(first.get("ipd_mm"), READBACK_TOLERANCE_MM):
+            raise IpdError("The headset is not reporting physical lens spacing")
+        eyes = first.get("eye_tracking")
+        if not isinstance(eyes, dict) or eyes.get("enabled") is not True:
+            raise IpdError("Eye tracking is disabled")
+        result = first["auto_ipd"]
+        if result.get("state") == "running":
+            raise IpdError("The driver already has an IPD adjustment in progress")
+        if type(result.get("at")) is not int:
+            raise IpdError("The driver has no IPD request timestamp")
+        at = request(directory, first)
+        print("Look straight ahead and keep both eyes visible.", flush=True)
+        deadline = time.monotonic() + ADJUST_SECONDS
+        target = None
+        while time.monotonic() < deadline:
+            time.sleep(POLL_SECONDS)
+            data = status(directory)
+            if (data.get("serial") != first.get("serial")
+                    or data.get("runtime_started_unix_ms") != first.get("runtime_started_unix_ms")):
+                raise IpdError("Headset session changed during adjustment")
+            result = data["auto_ipd"]
+            ack = result.get("at")
+            if type(ack) is int and ack > at:
+                raise IpdError("Another request superseded this adjustment")
+            if ack != at or data["updated_unix_ms"] < at:
+                continue
+            if result.get("state") == "failed":
+                raise IpdError(result.get("message") or "The driver could not measure both eyes")
+            if result.get("state") == "done":
+                target = result.get("target_ipd_mm")
+                actual = data.get("ipd_mm")
+                if (valid_mm(target) and valid_mm(actual, READBACK_TOLERANCE_MM)
+                        and abs(actual - target) <= READBACK_TOLERANCE_MM + 1e-6):
+                    return actual
+        if valid_mm(target):
+            raise IpdError(f"The driver requested {target:g} mm; physical readback did not confirm it")
+        raise IpdError("The driver did not complete this IPD request in time")
+    finally:
+        os.close(lock)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--status", action="store_true", help="read the current physical lens spacing without adjustment")
+    args = parser.parse_args()
+    directory = state_directory()
+    if args.status:
+        data = live_status(directory)
+        actual = data.get("ipd_mm")
+        if not valid_mm(actual, READBACK_TOLERANCE_MM):
+            raise IpdError("Physical lens spacing unavailable")
+        print(f"Physical IPD: {actual:g} mm")
+        return
+    actual = adjust(directory)
+    print(f"Physical IPD: {actual:g} mm", flush=True)
+    notice = Path(__file__).resolve().with_name("pimax-ipd-notice")
+    if notice.is_file() and (directory.parent / "monado_comp_ipc").is_socket():
+        try:
+            subprocess.run([notice, f"{actual:g}"], check=True, timeout=7, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"pimax-ipd: headset notice failed: {error}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (IpdError, OSError, ValueError) as error:
+        sys.exit(f"pimax-ipd: {error}")

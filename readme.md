@@ -7,6 +7,7 @@ dashboard shows headset, controller, battery and tracking status.
 
 [Install the NixOS module](integration/readme.md) ·
 [Set up the room and controllers](docs/room-setup.md) ·
+[Adjust IPD during play](docs/apps.md#fit-the-lenses-to-the-wearer) ·
 [Run OpenXR apps and Unreal Editor](docs/apps.md) ·
 [Register the SteamVR driver](runtime/readme.md#steamvr)
 
