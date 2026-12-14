@@ -66,6 +66,8 @@ let
       ./room/status.patch
       ./ipd/status.patch
       ./room/private-runtime.patch
+      ./controllers/link.patch
+      ./controllers/queues.patch
       ./bounded-shutdown.patch
     ]
     ++ lib.optional serviceSupport ./bounded-frame-wait.patch;
@@ -76,6 +78,8 @@ let
       PIMAX_ROOM_MATCHER = "${roommap}/bin/p3c-roommap";
     };
     postPatch = hands.postPatch + ''
+      cp ${./controllers/link.rs} src/xrt/drivers/pimax_p3c/src/device/link.rs
+      cp ${./controllers/queues.hpp} src/xrt/tracking/constellation/queues.hpp
       cp ${./panel-sleep/panel_sleep.rs} src/xrt/drivers/pimax_p3c/src/device/session/panel_sleep.rs
       cp ${./room/recall.rs} src/xrt/drivers/pimax_p3c/src/device/camera/recall.rs
       cp ${./room/viewpoint.rs} src/xrt/drivers/pimax_p3c/src/device/camera/viewpoint.rs
@@ -157,6 +161,15 @@ let
   '';
 in
 {
+  controllerCheck = pkgs.runCommandCC "pimax-controller-check" { nativeBuildInputs = [ pkgs.rustc ]; } ''
+    rustc --edition=2021 --test ${./controllers/link.rs} -o test-link
+    ./test-link
+    "$CXX" -std=c++20 -pthread -Wall -Wextra -Werror \
+      -isystem ${src}/src/xrt/include -isystem ${src}/src/xrt/auxiliary \
+      -I${./controllers} ${./controllers/test-queues.cpp} -o test-queues
+    ./test-queues
+    touch "$out"
+  '';
   randrCheck = import ./randr/check.nix { inherit pkgs monado; };
   handTrackingCheck = handTests.check;
   handTrackingReplay = handTests.replay;

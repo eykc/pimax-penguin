@@ -1,0 +1,262 @@
+--- a/src/xrt/drivers/pimax_p3c/src/device/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/mod.rs
+@@ -3,6 +3,7 @@
+ pub mod eye;
+ mod constellation;
+ mod controller;
++mod link;
+ mod hands;
+ pub mod hmd;
+ pub mod session;
+--- a/src/xrt/drivers/pimax_p3c/src/device/tracking.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/tracking.rs
+@@ -1,6 +1,7 @@
+ use crate::device::camera::camera_settings::CameraSettings;
+ use crate::device::camera::frame::Graph;
+ use crate::device::constellation::{Constellation, Hand};
++use crate::device::link::ControllerLink;
+ use crate::device::slam::Slam;
+ use crate::xrt::skew_tracker::SkewTracker;
+ use pimax_protocol::status::hmd::HmdStatus;
+@@ -39,6 +40,7 @@
+     pub brightness: Mutex<u8>,
+     pub hmd_status: Mutex<Option<Latest<HmdStatus>>>,
+     pub panel_sleep: OnceLock<Mutex<crate::device::session::panel_sleep::PanelSleep>>,
++    pub controller_links: [Arc<ControllerLink>; 2],
+     pub controller_status: [Mutex<Option<Latest<ControllerStatus>>>; 2],
+     /// Last reported controller battery percent (0..=100), or `u8::MAX` if unknown.
+     pub controller_battery_percent: [AtomicU8; 2],
+@@ -61,6 +63,7 @@
+             brightness: Mutex::new(0),
+             hmd_status: Mutex::new(None),
+             panel_sleep: OnceLock::new(),
++            controller_links: Default::default(),
+             controller_status: [Mutex::new(None), Mutex::new(None)],
+             controller_battery_percent: [AtomicU8::new(u8::MAX), AtomicU8::new(u8::MAX)],
+             controller_haptic_queue: Mutex::new(ArrayDeque::new()),
+@@ -69,13 +72,8 @@
+         }
+     }
+ 
+-    pub fn controller_battery(&self, hand: Hand, now_ns: i64, timeout_ns: i64) -> Option<u8> {
+-        let connected = self.controller_status[hand as usize]
+-            .lock()
+-            .unwrap()
+-            .as_ref()
+-            .is_some_and(|l| now_ns - l.timestamp_ns < timeout_ns);
+-        if !connected {
++    pub fn controller_battery(&self, hand: Hand, now_ns: i64) -> Option<u8> {
++        if !self.controller_links[hand as usize].connected(now_ns) {
+             return None;
+         }
+         let pct = self.controller_battery_percent[hand as usize].load(Ordering::Relaxed);
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status.rs
+@@ -372,6 +372,7 @@
+             PimaxSubDevice::ControllerRight => Hand::Right,
+             _ => return,
+         };
++        tracking.controller_links[hand as usize].report(self.imu[0].timestamp_us, now_ns());
+         let diag = &CONTROLLER_DIAG[hand as usize];
+         diag.reports.fetch_add(1, Ordering::Relaxed);
+         let to_host = |sample: &ImuSample| {
+--- a/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/session/status_file.rs
+@@ -10,7 +10,6 @@
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ 
+ const WRITE_INTERVAL: Duration = Duration::from_secs(1);
+-const CONTROLLER_TIMEOUT_NS: i64 = 2_000_000_000;
+ 
+ pub(super) struct StatusFile {
+     dir: PathBuf,
+@@ -61,12 +60,8 @@
+         let now = now_ns();
+         let (gaze, eyes) = tracking.eye.get().map(|eye| eye.diagnostics()).unwrap_or_default();
+         let controller = |hand: Hand| {
+-            let connected = tracking.controller_status[hand as usize]
+-                .lock()
+-                .unwrap()
+-                .as_ref()
+-                .is_some_and(|l| now - l.timestamp_ns < CONTROLLER_TIMEOUT_NS);
+-            let battery_percent = tracking.controller_battery(hand, now, CONTROLLER_TIMEOUT_NS);
++            let connected = tracking.controller_links[hand as usize].connected(now);
++            let battery_percent = tracking.controller_battery(hand, now);
+             json!({ "connected": connected, "battery_percent": battery_percent })
+         };
+         let ipd_mm = tracking.ipd_meters().map(|m| (m as f64 * 100_000.0).round() / 100.0);
+--- a/src/xrt/drivers/pimax_p3c/src/device/controller/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/controller/mod.rs
+@@ -93,11 +93,8 @@
+     out_charging: *mut bool,
+     out_charge: *mut f32,
+ ) -> xrt_result_t {
+-    const CONTROLLER_TIMEOUT_NS: i64 = 2_000_000_000;
+     let me = unsafe { &*(xdev as *const PimaxController) };
+-    let pct = me
+-        .tracking
+-        .controller_battery(me.hand, crate::util::now_ns(), CONTROLLER_TIMEOUT_NS);
++    let pct = me.tracking.controller_battery(me.hand, crate::util::now_ns());
+     unsafe {
+         if let Some(pct) = pct {
+             if !out_present.is_null() {
+--- a/src/xrt/drivers/pimax_p3c/src/device/camera/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/camera/mod.rs
+@@ -159,7 +159,9 @@
+         if self.ir_frames % IR_AUTO_EXPOSURE_EVERY == 0 {
+             self.ir_exposure.update(&self.tracking, header, band);
+         }
+-        push_cams(band, &self.ir_sinks);
++        if self.tracking.constellation.get().is_some_and(|c| c.needs_ir(now_ns())) {
++            push_cams(band, &self.ir_sinks);
++        }
+     }
+ 
+     fn on_visual_frame(&mut self, header: &FrameHeader, band: &FrameRef, timestamp_ns: i64) {
+--- a/src/xrt/drivers/pimax_p3c/src/device/constellation/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/constellation/mod.rs
+@@ -140,7 +140,8 @@
+             .zip([controller_imu.0, controller_imu.1])
+         {
+             let Some(model) = model else { continue };
+-            slots[hand as usize] = Slot::add_to_tracker(tracker, imu_format, hand, model);
++            let link = tracking.controller_links[hand as usize].clone();
++            slots[hand as usize] = Slot::add_to_tracker(tracker, imu_format, hand, model, link);
+         }
+ 
+         Some(Self { frame_sinks, _source: source, _tees: tees, slots })
+@@ -151,12 +152,21 @@
+         &self.frame_sinks
+     }
+ 
++    pub fn needs_ir(&self, now_ns: i64) -> bool {
++        // An explicit blob dump also works without a controller model.
++        !self._tees.is_empty() || self.slots.iter().flatten().any(|slot| slot.link.connected(now_ns))
++    }
++
+     pub fn has_controller(&self, hand: Hand) -> bool {
+         self.slots[hand as usize].is_some()
+     }
+ 
+     pub fn get_pose(&self, hand: Hand, when_ns: i64) -> Option<xrt_space_relation> {
+-        self.slots[hand as usize].as_ref()?.get_pose(when_ns)
++        let slot = self.slots[hand as usize].as_ref()?;
++        if !slot.link.connected(crate::util::now_ns()) {
++            return None;
++        }
++        slot.get_pose(when_ns)
+     }
+ 
+     pub fn push_controller_imu(&self, hand: Hand, timestamp_ns: i64, accel_m_s2: [f64; 3], gyro_rad_s: [f64; 3]) {
+--- a/src/xrt/drivers/pimax_p3c/src/device/constellation/slot/mod.rs
++++ b/src/xrt/drivers/pimax_p3c/src/device/constellation/slot/mod.rs
+@@ -1,7 +1,9 @@
+ mod pose;
+ 
+ use crate::device::constellation::led_model::LedModel;
++use crate::device::link::ControllerLink;
+ use crate::util::create_xrt_imu_sample;
++use std::sync::Arc;
+ 
+ use super::Hand;
+ 
+@@ -15,6 +17,7 @@
+ #[repr(C)]
+ pub struct Slot {
+     base: t_constellation_tracker_device,
++    pub(super) link: Arc<ControllerLink>,
+     tracker: *mut t_constellation_tracker,
+     imu_sink: AtomicPtr<xrt_imu_sink>,
+     t_imu_device: xrt_pose,
+@@ -22,11 +25,12 @@
+ }
+ 
+ impl Slot {
+-    fn new(tracker: *mut t_constellation_tracker, t_imu_device: xrt_pose) -> Box<Self> {
++    fn new(tracker: *mut t_constellation_tracker, t_imu_device: xrt_pose, link: Arc<ControllerLink>) -> Box<Self> {
+         Box::new(Slot {
+             base: t_constellation_tracker_device {
+                 push_constellation_tracker_sample: Some(slot_push_sample),
+             },
++            link,
+             tracker,
+             imu_sink: AtomicPtr::new(ptr::null_mut()),
+             t_imu_device,
+@@ -39,9 +43,10 @@
+         imu_format: ImuFormat,
+         hand: Hand,
+         mut model: LedModel,
++        link: Arc<ControllerLink>,
+     ) -> Option<Box<Self>> {
+         model_to_imu_frame(&mut model);
+-        let mut slot = Self::new(tracker, model.device_to_imu);
++        let mut slot = Self::new(tracker, model.device_to_imu, link);
+         let mut imu_calibration = xrt_imu_noise_calibration {
+             // Pimax P3C controller IMU runs at 500 Hz nominal (2 ms).
+             nominal_sample_interval_ns: 2_000_000,
+@@ -83,6 +88,7 @@
+             // (unless `CONSTELLATION_TRACKER_PROFILE=upstream`, which solves IMU extrinsics online).
+             imu_extrinsics_known: !super::upstream_profile(),
+             imu_calibration,
++            is_connected: Some(slot_is_connected),
+         };
+         let ret = unsafe {
+             t_constellation_tracker_add_device(tracker, &mut params, &mut slot.base, &mut slot.id)
+@@ -116,6 +122,12 @@
+     }
+ }
+ 
++unsafe extern "C" fn slot_is_connected(device: *mut t_constellation_tracker_device) -> bool {
++    // Slot is repr(C) with the registered device first and lives as long as the tracker.
++    let slot = unsafe { &*(device as *const Slot) };
++    slot.link.connected(crate::util::now_ns())
++}
++
+ unsafe extern "C" fn slot_push_sample(
+     _device: *mut t_constellation_tracker_device,
+     _sample: *mut t_constellation_tracker_sample,
+--- a/src/xrt/tracking/constellation/t_constellation_tracker.h
++++ b/src/xrt/tracking/constellation/t_constellation_tracker.h
+@@ -102,6 +102,9 @@
+ 	 * The calibration details for the pushed IMU samples.
+ 	 */
+ 	struct xrt_imu_noise_calibration imu_calibration;
++
++	//! Optional radio presence check. Called concurrently by the camera workers.
++	bool (*is_connected)(struct t_constellation_tracker_device *device);
+ };
+ 
+ enum t_constellation_tracker_flags
+--- a/src/xrt/tracking/constellation/t_constellation_tracker.cpp
++++ b/src/xrt/tracking/constellation/t_constellation_tracker.cpp
+@@ -186,6 +186,10 @@
+ {
+ 	uint32_t device_count = 0;
+ 	for (std::unique_ptr<Device> &device : tracker->devices) {
++		// A device that woke after this frame's predictions joins on the next frame.
++		if (device->params.is_connected && !sample.getDeviceState(device->id)) {
++			continue;
++		}
+ 		assert(device_count < out_devices.max_size());
+ 		out_devices[device_count++] = device.get();
+ 	}
+@@ -1175,6 +1179,9 @@
+ 
+ 	// Figure out where all the devices are first, so we can then sort it.
+ 	for (std::unique_ptr<Device> &device : tracker->devices) {
++		if (device->params.is_connected && !device->params.is_connected(device->device)) {
++			continue;
++		}
+ 		xrt_space_relation device_predicted_relation = XRT_SPACE_RELATION_ZERO; //< AKA "the prior"
+ 		optimizer::PoseCovarianceMatrix prior_cov = optimizer::PoseCovarianceMatrix::Zero();
+ 		device->sensor_fusion->getKeyframeTrackedPose(sample.timestamp_ns, device_predicted_relation, &prior_cov);
+--- a/src/xrt/state_trackers/gui/gui_scene_constellation_tracker_test.cpp
++++ b/src/xrt/state_trackers/gui/gui_scene_constellation_tracker_test.cpp
+@@ -156,6 +156,7 @@
+ 			    .imu_sink = nullptr,
+ 			    .imu_extrinsics_known = false,
+ 			    .imu_calibration = {},
++			    .is_connected = nullptr,
+ 			};
+ 			// safe value to not trip assert, no imu samples are even pushed
+ 			device_params.imu_calibration.nominal_sample_interval_ns = U_TIME_1MS_IN_NS;

@@ -44,6 +44,26 @@ pimax-openxr --gpu nvidia hello_xr -g Vulkan2
 
 Use `PIMAX_GPU=amd` or `PIMAX_GPU=nvidia` for clients started through another wrapper. An explicit `--gpu` takes priority. In a native X11 session on AMD, the launcher sets `XRT_COMPOSITOR_FORCE_RANDR=1` by default. A graphics client reports an error if the compositor cannot acquire the headset display. Use `XRT_COMPOSITOR_FORCE_RANDR=0` to restore normal compositor selection. Check the runtime's selected builder, headset name and display target when verifying a physical session.
 
+## Controller tracking
+
+The headset radio stays active even when both controllers are off.
+The driver registers both OpenXR controllers at startup and uses fresh
+radio reports to select which ones to search for on each infrared frame.
+An explicit `PIMAX_BLOB_DUMP` keeps the infrared detectors running for
+diagnostics. [Connecting controllers](../docs/room-setup.md#connect-controllers)
+
+Each camera keeps the newest pending sample for fast pose tracking and
+for the slower search used to recover a lost pose. During overload the
+tracker reports how many pending samples it replaced across all cameras
+at most once every ten seconds, with a final count at shutdown. These
+counts cover controller tracking, separate from headset display frames.
+
+Run the radio timeout, reconnect, worker wake-up and overload tests offline.
+
+```sh
+nix-build runtime -A controllerCheck --no-out-link
+```
+
 ## SteamVR
 
 SteamVR loads the packaged Monado hardware driver into `vrserver`. The driver supplies the full Dream Air, its head tracking and its controller inputs. Valve's compositor drives the display. Quit any running Dream Air OpenXR app before starting SteamVR so it can acquire the headset.

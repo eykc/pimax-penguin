@@ -1,0 +1,155 @@
+--- a/src/xrt/tracking/constellation/t_constellation_tracker.cpp
++++ b/src/xrt/tracking/constellation/t_constellation_tracker.cpp
+@@ -469,6 +469,15 @@
+ 	u_sink_debug_destroy(&this->fast_processing_thread_data.debug_sink);
+ }
+ 
++static void
++report_camera_drops(ConstellationTracker *tracker, SampleDrops drops)
++{
++	if (drops.fast || drops.slow) {
++		CT_WARN(tracker, "Constellation tracker dropped %" PRIu64 " fast and %" PRIu64 " slow camera samples since last report",
++		        drops.fast, drops.slow);
++	}
++}
++
+ void
+ Camera::pushBlobs(t_blob_observation &tbo)
+ {
+@@ -515,22 +524,9 @@
+ 		// This function can throw, don't do it inside the lock
+ 		CameraSample sample{tbo, this};
+ 
+-		// Send to the fast thread
+-		os_thread_helper_lock(&this->fast_processing_thread);
+-		{
+-			if (this->fast_processing_thread_data.sample.has_value()) {
+-				// Warn that we're dropping a frame
+-				CT_WARN(tracker,
+-				        "Dropping fast sample %" PRIu64 " at ts %" PRIi64
+-				        ". Tracker is likely running slow.",
+-				        this->fast_processing_thread_data.sample->id,
+-				        this->fast_processing_thread_data.sample->timestamp_ns);
+-			}
+-
+-			this->fast_processing_thread_data.sample = sample;
+-			os_thread_helper_signal_locked(&this->fast_processing_thread);
+-		}
+-		os_thread_helper_unlock(&this->fast_processing_thread);
++		if (publish_latest(this->fast_processing_thread, this->fast_processing_thread_data.sample, sample)) {
++			report_camera_drops(tracker, tracker->camera_drops.record(CameraQueue::Fast, os_monotonic_get_ns()));
++		}
+ 	}
+ }
+ 
+@@ -583,20 +579,9 @@
+ void
+ Camera::deferSampleToSlowThread(CameraSample &sample)
+ {
+-	os_thread_helper_lock(&this->slow_processing_thread);
+-	{
+-		if (this->slow_processing_thread_data.sample.has_value()) {
+-			// Warn that we're dropping a frame.
+-			CT_WARN(this->tracker,
+-			        "Dropping slow sample %" PRIu64 " at ts %" PRIi64 ". Tracker is likely running slow.",
+-			        this->slow_processing_thread_data.sample->id,
+-			        this->slow_processing_thread_data.sample->timestamp_ns);
+-		}
+-
+-		this->slow_processing_thread_data.sample = sample;
+-		os_thread_helper_signal_locked(&this->slow_processing_thread);
+-	}
+-	os_thread_helper_unlock(&this->slow_processing_thread);
++	if (publish_latest(this->slow_processing_thread, this->slow_processing_thread_data.sample, sample)) {
++		report_camera_drops(tracker, tracker->camera_drops.record(CameraQueue::Slow, os_monotonic_get_ns()));
++	}
+ }
+ 
+ bool
+@@ -2502,6 +2487,7 @@
+ 		os_thread_helper_destroy(&this->rig_calibration_thread);
+ 	}
+ 
++	report_camera_drops(this, camera_drops.flush());
+ 	CT_DEBUG(this, "Destroying constellation tracker");
+ }
+ 
+@@ -2756,22 +2742,9 @@
+ {
+ 	Camera *camera = (Camera *)ptr;
+ 
+-	os_thread_helper_lock(&camera->slow_processing_thread);
+-	while (os_thread_helper_is_running_locked(&camera->slow_processing_thread)) {
+-		os_thread_helper_wait_locked(&camera->slow_processing_thread);
+-
+-		std::optional<CameraSample> maybe_sample = camera->slow_processing_thread_data.sample;
+-		camera->slow_processing_thread_data.sample.reset();
+-
+-		os_thread_helper_unlock(&camera->slow_processing_thread);
+-
+-		if (auto sample = maybe_sample) {
+-			camera->processSampleSlow(*sample);
+-		}
+-
+-		os_thread_helper_lock(&camera->slow_processing_thread);
+-	}
+-	os_thread_helper_unlock(&camera->slow_processing_thread);
++	while (auto sample = take_latest(camera->slow_processing_thread, camera->slow_processing_thread_data.sample)) {
++		camera->processSampleSlow(*sample);
++	}
+ 
+ 	return NULL;
+ }
+@@ -2781,27 +2754,13 @@
+ {
+ 	Camera *camera = (Camera *)ptr;
+ 
+-	os_thread_helper_lock(&camera->fast_processing_thread);
+-	while (os_thread_helper_is_running_locked(&camera->fast_processing_thread)) {
+-		os_thread_helper_wait_locked(&camera->fast_processing_thread);
+-
+-		std::optional<CameraSample> maybe_sample = camera->fast_processing_thread_data.sample;
+-		camera->fast_processing_thread_data.sample.reset();
+-
+-		os_thread_helper_unlock(&camera->fast_processing_thread);
+-
+-		if (auto sample = maybe_sample) {
+-			if (camera->processSampleFast(*sample)) {
+-				CT_TRACE(camera->tracker,
+-				         "Fast processing for camera %p failed, deferring to slow thread",
+-				         (void *)camera);
+-				camera->deferSampleToSlowThread(*sample);
+-			}
+-		}
+-
+-		os_thread_helper_lock(&camera->fast_processing_thread);
+-	}
+-	os_thread_helper_unlock(&camera->fast_processing_thread);
++	while (auto sample = take_latest(camera->fast_processing_thread, camera->fast_processing_thread_data.sample)) {
++		if (camera->processSampleFast(*sample)) {
++			CT_TRACE(camera->tracker, "Fast processing for camera %p failed, deferring to slow thread",
++			         (void *)camera);
++			camera->deferSampleToSlowThread(*sample);
++		}
++	}
+ 
+ 	return NULL;
+ }
+--- a/src/xrt/tracking/constellation/t_constellation_tracker_internal.hpp
++++ b/src/xrt/tracking/constellation/t_constellation_tracker_internal.hpp
+@@ -33,6 +33,7 @@
+ #include "correspondence_search.h"
+ #include "led_search_model.h"
+ #include "pose_metrics.h"
++#include "queues.hpp"
+ #include "t_constellation_tracker.h"
+ #include "optimizer/pose_optimize.hpp"
+ #include "optimizer/rig_calibration.hpp"
+@@ -467,6 +468,7 @@
+ 	bool running = true;
+ 
+ 	enum u_logging_level log_level;
++	CameraDropSummary camera_drops;
+ 
+ 	t_constellation_tracker_params params;
+ 

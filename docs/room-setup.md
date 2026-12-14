@@ -62,7 +62,9 @@ The mapper saves visual descriptors, 3D points and room setup locally under `${X
 
 ## Connect controllers
 
-Power on the Pimax SLAM controllers. Previously paired controllers reconnect to the headset radio. The dashboard reports input and battery status separately for each controller. A passive check works between games.
+You can start a game or Unreal Editor with both Pimax SLAM controllers off. Turn on either paired controller at any time. Its first fresh motion report enables the next infrared frame to search for it. Keep the controller in view of the headset cameras to acquire its pose.
+
+After two seconds without fresh reports, Penguin stops searching for that controller. When both are off, the headset keeps listening for them while head and hand tracking continue. The dashboard reports input and battery status separately for each controller. A passive check works between games.
 
 ```sh
 bin/pimax-pair --check right
