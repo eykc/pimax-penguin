@@ -68,11 +68,15 @@ def valid_mm(value, tolerance=0):
 
 
 def eye_diagnostics(snapshot):
-    """Return a USB check only when the runtime is waiting, plus a readable eye status."""
+    """Check USB before a cold start or while the driver is waiting for data."""
     eye = snapshot.get("eye_tracking")
     state = eye.get("state") if isinstance(eye, dict) else None
-    if state == "waiting for EyeChip":
+    if state in ("waiting for EyeChip", "idle"):
         access = eye_usb_access()
+        if state == "idle":
+            if access == "needs access":
+                return access, "EyeChip is idle. " + WAITING_MESSAGES[access]
+            return None, state
         return access, "The runtime is waiting for EyeChip. " + WAITING_MESSAGES[access]
     return None, state if isinstance(state, str) else None
 

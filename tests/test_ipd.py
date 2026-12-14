@@ -117,6 +117,14 @@ class IpdTests(unittest.TestCase):
         self.assertEqual(self.settings.read_text(), '{"PIMAX_BRIGHTNESS":"50"}')
         self.spawn.assert_not_called()
 
+    def test_idle_tracker_with_denied_usb_does_not_start_a_measurement(self):
+        self.data["eye_tracking"]["state"] = "idle"
+        self.publish()
+        self.usb.return_value = "needs access"
+        with self.assertRaisesRegex(ipd.IpdError, "EyeChip is idle.*lacks read/write"):
+            ipd.main()
+        self.assertFalse(self.settings.exists())
+
     def test_eye_sample_failure_reports_what_is_waiting_at_failure(self):
         def fail(at):
             self.data["eye_tracking"]["state"] = "waiting for EyeChip"
@@ -125,7 +133,7 @@ class IpdTests(unittest.TestCase):
         for access, message in [("needs access", "lacks read/write access"),
                                 ("not detected", "not visible"), ("ready", "may still be starting")]:
             with self.subTest(access=access):
-                self.data["eye_tracking"]["state"] = "idle"
+                self.data["eye_tracking"]["state"] = "receiving; no gaze"
                 self.publish()
                 self.usb.return_value = access
                 self.next_snapshot = fail
