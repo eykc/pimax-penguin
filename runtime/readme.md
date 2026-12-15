@@ -18,14 +18,21 @@ The runtime is built twice from the same source. `pimax-openxr` loads
 it into the app. Room setup, the gaze tools and the panel check use that
 build. Room setup finds the driver's files by the app's process id.
 
-`pimax-openxr --service`, which `pimax-run` uses, starts `monado-service`
-first and runs the app as its client. On an RTX 4080 a packaged Unreal
-game with its desktop mirror froze the lenses in 12 of 20 in-process
-sessions, mostly within 35 seconds: the compositor thread never returned
-from the NVIDIA driver. As a service the same game ran 25 minutes, and
-one of six sessions stopped presenting for a reason not yet found. The
-service build carries `bounded-frame-wait.patch` because it was proven
-with it. Service mode on AMD is untested.
+`pimax-run` uses `pimax-openxr --service` to start `monado-service`
+and run the app as its client. On an RTX 4080 the lenses sometimes froze
+during level changes while the game continued to submit frames.
+
+For Dream Air in NVIDIA direct mode the service prefers immediate
+presentation when supported. This completed 16 level changes under CPU
+load in one test. Check the lenses for tearing. To compare with FIFO,
+set `XRT_COMPOSITOR_PRESENT_MODE=fifo` before `pimax-run`. An explicit
+mode or `XRT_COMPOSITOR_USE_PRESENT_WAIT=1` takes precedence.
+
+The service gives each display image its own presentation semaphore.
+It waits for rendering to finish before releasing frame resources.
+After one second it logs a warning and waits up to four more seconds.
+If the fence still hasn't signaled or the driver returns an error,
+the service requests session shutdown. Relaunch to start a new session.
 
 Tracking uses the desktop user's private `XDG_RUNTIME_DIR` (mode 0700).
 Basalt reads camera calibration from exclusive 0600 files in a temporary
