@@ -70,7 +70,11 @@ let
       ./controllers/queues.patch
       ./bounded-shutdown.patch
     ]
-    ++ lib.optional serviceSupport ./bounded-frame-wait.patch;
+    ++ lib.optionals serviceSupport [
+      ./present-semaphores.patch
+      ./bounded-frame-wait.patch
+      ./nvidia-direct-present.patch
+    ];
     env = (prev.env or { }) // {
       PIMAX_CONFIG_DATA = "${displayConfigs}";
       PIMAX_GPU_PYTHON = lib.getExe pkgs.python3;

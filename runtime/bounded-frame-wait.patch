@@ -1,54 +1,72 @@
-After each frame the compositor called vkQueueWaitIdle, which has no time
-limit and on NVIDIA direct mode also waits for the flip. Wait for the
-frame's own fence for at most one second instead, and say so in the log.
+Wait once per frame before releasing its resources. The old one-second
+wait fell through to cleanup on timeout, then the next submit waited on
+the same fence forever. A slow frame gets four more seconds to finish.
 
-This does not cure the NVIDIA stall met with an in-process compositor: the
-next frame then blocks on submit. It is in the service build because that
-build was proven on a headset with it and has not been tried without.
+Only apply this to the standalone service. A failed fence leaves GPU
+resources in use, so even rebuilding the swapchain can block in queue
+idle. Ask the IPC server to end its clients' sessions and stop instead.
 
 --- a/src/xrt/compositor/main/comp_renderer.c
 +++ b/src/xrt/compositor/main/comp_renderer.c
-@@ -686,6 +686,24 @@
- 	r->fenced_buffer = -1;
- }
+@@ -47,6 +47,7 @@
+ #include "vk/vk_submit_helpers.h"
  
-+static void
-+renderer_wait_for_frame_fence(struct comp_renderer *r)
-+{
-+	COMP_TRACE_MARKER();
-+
-+	if (r->fenced_buffer < 0) {
-+		return;
-+	}
-+
-+	struct vk_bundle *vk = &r->c->base.vk;
-+	VkResult ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, U_TIME_1S_IN_NS);
-+	if (ret == VK_TIMEOUT) {
-+		COMP_WARN(r->c, "Frame did not finish rendering within one second");
-+	} else if (ret != VK_SUCCESS) {
-+		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_str_result(ret));
-+	}
-+}
-+
- static inline bool
- requires_present_acquire_wait(struct comp_renderer *r)
- {
-@@ -1226,13 +1244,12 @@
+ #include <string.h>
++#include <signal.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <assert.h>
+@@ -680,11 +681,19 @@
  	}
  
- 	/*
+ 	struct vk_bundle *vk = &r->c->base.vk;
+-	VkResult ret;
+-
+-	ret = vk->vkWaitForFences(vk->device, 1, &r->fences[r->fenced_buffer], VK_TRUE, UINT64_MAX);
++	const VkFence *fence = &r->fences[r->fenced_buffer];
++	VkResult ret = vk->vkWaitForFences(vk->device, 1, fence, VK_TRUE, U_TIME_1S_IN_NS);
++	if (ret == VK_TIMEOUT) {
++		COMP_WARN(r->c, "Frame still rendering after one second");
++		ret = vk->vkWaitForFences(vk->device, 1, fence, VK_TRUE, 4LL * U_TIME_1S_IN_NS);
++	}
+ 	if (ret != VK_SUCCESS) {
+-		COMP_ERROR(r->c, "vkWaitForFences: %s", vk_str_result(ret));
++		// The service asks clients to end their sessions. Never recycle in-flight resources.
++		COMP_ERROR(r->c, "Frame fence failed (%s), stopping Monado service", vk_str_result(ret));
++		raise(SIGTERM);
++		// Allow three seconds for clients and two for compositor shutdown, plus scheduling slack.
++		os_nanosleep(6LL * U_TIME_1S_IN_NS);
++		_Exit(EXIT_FAILURE);
+ 	}
+ 
+ 	r->fenced_buffer = -1;
+@@ -722,12 +731,6 @@
+ 	assert(frame_id >= 0);
+ 
+ 
+-	/*
+-	 * Wait for previous frame's work to complete.
+-	 */
+-
+-	// Wait for the last fence, if any.
+-	renderer_wait_for_last_fence(r);
+ 	assert(r->fenced_buffer < 0);
+ 
+ 	assert(r->acquired_buffer >= 0);
+@@ -1234,14 +1237,8 @@
+ 		    rect);                     //
+ 	}
+ 
+-	/*
 -	 * This fixes a lot of validation issues as it makes sure that the
 -	 * command buffer has completed and all resources referred by it can
 -	 * now be manipulated.
 -	 *
 -	 * This is done after a swap so isn't time critical.
-+	 * Make sure that the command buffer has completed, so all resources
-+	 * referred by it can now be manipulated. Wait on this frame's own
-+	 * fence with a limit: vkQueueWaitIdle has none, and on NVIDIA direct
-+	 * mode it also waits for the flip, which can stall forever.
- 	 */
+-	 */
 -	renderer_wait_queue_idle(r);
-+	renderer_wait_for_frame_fence(r);
++	// Wait for rendering before freeing frame resources. Queue idle also waits for the flip.
++	renderer_wait_for_last_fence(r);
  
  	/*
  	 * Free any resources and finalize the scratch images,

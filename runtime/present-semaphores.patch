@@ -1,0 +1,240 @@
+A submit fence tells us that rendering finished. The display may still
+be waiting on the binary semaphore passed to vkQueuePresentKHR. Give
+each swapchain image its own signal and select it on acquire. Waiting
+on that acquire before signaling again orders reuse after presentation.
+
+Only expose complete view/semaphore pairs, including after a resize.
+See https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html
+
+--- a/src/xrt/compositor/main/comp_target.h
++++ b/src/xrt/compositor/main/comp_target.h
+@@ -63,6 +63,8 @@
+ {
+ 	VkImage handle;
+ 	VkImageView view;
++	//! WSI owns this semaphore until the same image is acquired again.
++	VkSemaphore render_complete;
+ };
+ 
+ /*!
+--- a/src/xrt/compositor/main/comp_target_swapchain.c
++++ b/src/xrt/compositor/main/comp_target_swapchain.c
+@@ -114,16 +114,18 @@
+ 	struct vk_bundle *vk = get_vk(cts);
+ 
+ 	for (uint32_t i = 0; i < cts->base.image_count; i++) {
+-		if (cts->base.images[i].view == VK_NULL_HANDLE) {
+-			continue;
+-		}
+-
+-		vk->vkDestroyImageView(vk->device, cts->base.images[i].view, NULL);
+-		cts->base.images[i].view = VK_NULL_HANDLE;
+-	}
+-
++		struct comp_target_image *image = &cts->base.images[i];
++		vk->vkDestroySemaphore(vk->device, image->render_complete, NULL);
++		vk->vkDestroyImageView(vk->device, image->view, NULL);
++	}
++
++	cts->base.semaphores.render_complete = VK_NULL_HANDLE;
++#ifdef VK_KHR_shared_presentable_image
++	cts->shared_present_acquired = false;
++#endif
+ 	free(cts->base.images);
+ 	cts->base.images = NULL;
++	cts->base.image_count = 0;
+ }
+ 
+ static void
+@@ -149,8 +151,11 @@
+ 	 * Create image views.
+ 	 */
+ 
+-	cts->base.image_count = image_count;
+-	cts->base.images = U_TYPED_ARRAY_CALLOC(struct comp_target_image, cts->base.image_count);
++	cts->base.images = U_TYPED_ARRAY_CALLOC(struct comp_target_image, image_count);
++	if (cts->base.images == NULL) {
++		COMP_ERROR(cts->base.c, "Could not allocate swapchain images");
++		goto err;
++	}
+ 
+ 	VkImageSubresourceRange subresource_range = {
+ 	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -160,18 +165,23 @@
+ 	    .layerCount = 1,
+ 	};
+ 
+-	for (uint32_t i = 0; i < cts->base.image_count; i++) {
+-		cts->base.images[i].handle = images[i];
+-		vk_create_view(                 //
+-		    vk,                         // vk_bundle
+-		    cts->base.images[i].handle, // image
+-		    VK_IMAGE_VIEW_TYPE_2D,      // type
+-		    cts->surface.format.format, // format
+-		    subresource_range,          // subresource_range
+-		    &cts->base.images[i].view); // out_view
+-
+-
+-		VK_NAME_IMAGE_VIEW(vk, cts->base.images[i].view, "comp_target_swapchain image view");
++	VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++	for (uint32_t i = 0; i < image_count; i++) {
++		struct comp_target_image *image = &cts->base.images[i];
++		image->handle = images[i];
++		ret = vk_create_view(vk, image->handle, VK_IMAGE_VIEW_TYPE_2D, cts->surface.format.format,
++		                     subresource_range, &image->view);
++		VK_CHK_WITH_GOTO(ret, "vk_create_view", err);
++		VK_NAME_IMAGE_VIEW(vk, image->view, "comp_target_swapchain image view");
++
++		ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &image->render_complete);
++		if (ret != VK_SUCCESS) {
++			vk->vkDestroyImageView(vk->device, image->view, NULL);
++			COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
++			goto err;
++		}
++		cts->base.image_count++;
++		VK_NAME_SEMAPHORE(vk, image->render_complete, "comp_target_swapchain render complete");
+ 	}
+ 
+ 	free(images);
+@@ -179,7 +189,8 @@
+ 	return;
+ 
+ err:
+-	cts->base.image_count = 0;
++	free(images);
++	destroy_image_views(cts);
+ }
+ 
+ static VkExtent2D
+@@ -668,14 +679,9 @@
+ 		vk->vkDestroySemaphore(vk->device, cts->base.semaphores.present_complete, NULL);
+ 		cts->base.semaphores.present_complete = VK_NULL_HANDLE;
+ 	}
+-
+-	if (cts->base.semaphores.render_complete != VK_NULL_HANDLE) {
+-		vk->vkDestroySemaphore(vk->device, cts->base.semaphores.render_complete, NULL);
+-		cts->base.semaphores.render_complete = VK_NULL_HANDLE;
+-	}
+-}
+-
+-static void
++}
++
++static bool
+ target_init_semaphores(struct comp_target_swapchain *cts)
+ {
+ 	struct vk_bundle *vk = get_vk(cts);
+@@ -689,19 +695,16 @@
+ 
+ 	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.present_complete);
+ 	if (ret != VK_SUCCESS) {
++		cts->base.semaphores.present_complete = VK_NULL_HANDLE;
+ 		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
++		return false;
+ 	}
+ 
+ 	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.present_complete,
+ 	                  "comp_target_swapchain semaphore present complete");
+ 
+ 	cts->base.semaphores.render_complete_is_timeline = false;
+-	ret = vk->vkCreateSemaphore(vk->device, &info, NULL, &cts->base.semaphores.render_complete);
+-	if (ret != VK_SUCCESS) {
+-		COMP_ERROR(cts->base.c, "vkCreateSemaphore: %s", vk_str_result(ret));
+-	}
+-
+-	VK_NAME_SEMAPHORE(vk, cts->base.semaphores.render_complete, "comp_target_swapchain semaphore render complete");
++	return true;
+ }
+ 
+ 
+@@ -730,11 +733,13 @@
+ 	// Free old image views.
+ 	destroy_image_views(cts);
+ 
+-	target_init_semaphores(cts);
++	if (!target_init_semaphores(cts)) {
++		ensure_pacer(cts, use_display_timing_if_available);
++		return;
++	}
+ 
+ 	VkSwapchainKHR old_swapchain_handle = cts->swapchain.handle;
+ 
+-	cts->base.image_count = 0;
+ 	cts->swapchain.handle = VK_NULL_HANDLE;
+ 	cts->present_mode = create_info->present_mode;
+ 	cts->preferred.color_space = create_info->color_space;
+@@ -956,7 +961,7 @@
+ comp_target_swapchain_has_images(struct comp_target *ct)
+ {
+ 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
+-	return cts->surface.handle != VK_NULL_HANDLE && cts->swapchain.handle != VK_NULL_HANDLE;
++	return cts->surface.handle != VK_NULL_HANDLE && cts->swapchain.handle != VK_NULL_HANDLE && ct->image_count > 0;
+ }
+ 
+ static VkResult
+@@ -986,7 +991,12 @@
+ 	    cts->base.semaphores.present_complete, // semaphore
+ 	    VK_NULL_HANDLE,                        // fence
+ 	    out_index);                            // pImageIndex
+-	VK_CHK_AND_RET(ret, "vkAcquireNextImageKHR");
++	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
++		return ret;
++	}
++
++	// Waiting for this acquire in the submit makes the image's previous present wait complete.
++	ct->semaphores.render_complete = ct->images[*out_index].render_complete;
+ 
+ #ifdef VK_KHR_shared_presentable_image
+ 	if (is_shared_presentable) {
+--- a/src/xrt/compositor/main/comp_renderer.c
++++ b/src/xrt/compositor/main/comp_renderer.c
+@@ -534,6 +534,7 @@
+ 	r->buffer_count = 0;
+ 	r->acquired_buffer = -1;
+ 	r->fenced_buffer = -1;
++	r->shared_present_semaphore_wait_once = false;
+ }
+ 
+ /*!
+@@ -605,6 +606,9 @@
+ 	}
+ 
+ 	comp_target_create_images(target, &info, r->c->base.vk.main_queue);
++	if (target->image_count == 0) {
++		return false;
++	}
+ 
+ 	bool pre_rotate = false;
+ 	if (target->surface_transform & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+@@ -812,6 +816,7 @@
+ 
+ 	if (ret != VK_SUCCESS) {
+ 		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_str_result(ret));
++		return;
+ 	}
+ 
+ 	r->acquired_buffer = buffer_index;
+@@ -1115,6 +1120,10 @@
+ 	if (r->acquired_buffer < 0) {
+ 		// Ensures that renderings are created.
+ 		renderer_acquire_swapchain_image(r);
++		if (r->acquired_buffer < 0) {
++			comp_frame_clear_locked(&c->frame.rendering);
++			return XRT_ERROR_VULKAN;
++		}
+ 	}
+ 
+ 	comp_target_update_timings(ct);
+--- a/src/xrt/compositor/main/comp_window_peek.c
++++ b/src/xrt/compositor/main/comp_window_peek.c
+@@ -310,8 +310,9 @@
+ 
+ 	uint32_t current;
+ 	VkResult ret = comp_target_acquire(&w->base.base, &current);
+-	if (ret != VK_SUCCESS) {
++	if (ret != VK_SUCCESS && ret != VK_SUBOPTIMAL_KHR) {
+ 		COMP_ERROR(w->c, "comp_target_acquire: %s", vk_str_result(ret));
++		return;
+ 	}
+ 
+ 	VkImage dst = w->base.base.images[current].handle;

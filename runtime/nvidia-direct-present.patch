@@ -1,0 +1,58 @@
+Prefer immediate presentation for Dream Air on NVIDIA direct displays
+that offer it. On an RTX 4080, FIFO stalled across level changes under
+CPU load. Immediate completed all sixteen changes in the same test.
+Keep explicit selections and leave other targets alone.
+
+--- a/src/xrt/compositor/main/comp_target_swapchain.c
++++ b/src/xrt/compositor/main/comp_target_swapchain.c
+@@ -21,6 +21,7 @@
+ 
+ #include "main/comp_compositor.h"
+ #include "main/comp_target_swapchain.h"
++#include "main/comp_window_dream_air.h"
+ 
+ #include <assert.h>
+ #include <stdlib.h>
+@@ -262,6 +263,26 @@
+ 	return preferred_at_least_image_count;
+ }
+ 
++static VkPresentModeKHR
++select_present_mode(struct comp_target_swapchain *cts, const struct vk_surface_info *info, VkPresentModeKHR requested)
++{
++#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
++	// On Dream Air with NVIDIA direct mode, FIFO can stall across level changes.
++	if (cts->display == VK_NULL_HANDLE || cts->base.c->target_factory != &comp_target_factory_direct_nvidia ||
++	    !is_dream_air(cts->base.c->xdev) || requested != VK_PRESENT_MODE_FIFO_KHR ||
++	    getenv("XRT_COMPOSITOR_PRESENT_MODE") != NULL || debug_get_bool_option_use_present_wait()) {
++		return requested;
++	}
++
++	for (uint32_t i = 0; i < info->present_mode_count; i++) {
++		if (info->present_modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
++			return VK_PRESENT_MODE_IMMEDIATE_KHR;
++		}
++	}
++#endif
++	return requested;
++}
++
+ static bool
+ check_surface_present_mode(struct comp_target_swapchain *cts,
+                            const struct vk_surface_info *info,
+@@ -741,7 +762,6 @@
+ 	VkSwapchainKHR old_swapchain_handle = cts->swapchain.handle;
+ 
+ 	cts->swapchain.handle = VK_NULL_HANDLE;
+-	cts->present_mode = create_info->present_mode;
+ 	cts->preferred.color_space = create_info->color_space;
+ 
+ 
+@@ -788,6 +808,7 @@
+ 	}
+ 
+ 	// Check that the present mode is supported.
++	cts->present_mode = select_present_mode(cts, &info, create_info->present_mode);
+ 	bool bret = check_surface_present_mode( //
+ 	    cts,                                //
+ 	    &info,                              //
